@@ -995,26 +995,25 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
             destination = f"Assets/Countdown/sounds/{sound_path.name}"
             artifacts[destination] = (sound_path, sources.add(sound_path))
             countdown_manifest["sounds"][label] = destination
-        # Normalize every step onto one common canvas (full-frame origin at
-        # top-left). Afternight fits each step image into the same label, so
-        # without this the taller Go frame (867px) would shrink GF relative
-        # to the 675px number frames.
+        # Capture every step into one bigger same-size box without moving
+        # the characters: pad each full frame by a uniform margin into a
+        # common canvas larger than the biggest frame. Every step PNG ends
+        # up identical in dimensions, and each frame's pixels stay exactly
+        # where they were in the source frame relative to one another.
         decoded_steps: dict[str, tuple[int, int, bytearray]] = {}
         for label, data in cropped_steps.items():
             dec = _read_png_rgba(data)
             if dec is not None:
                 decoded_steps[label] = dec
         if decoded_steps:
-            common_w = max(w for w, _h, _p in decoded_steps.values())
-            common_h = max(h for _w, h, _p in decoded_steps.values())
+            pad = 96
+            common_w = max(w for w, _h, _p in decoded_steps.values()) + pad * 2
+            common_h = max(h for _w, h, _p in decoded_steps.values()) + pad * 2
             for label, (w, h, pixels) in decoded_steps.items():
                 canvas = bytearray(common_w * common_h * 4)
-                # Bottom-align: GF's feet stay planted across steps; the
-                # taller Go frame's extra height is the sign above her.
-                y_offset = common_h - h
                 for row in range(h):
                     src = row * w * 4
-                    dst = (row + y_offset) * common_w * 4
+                    dst = ((row + pad) * common_w + pad) * 4
                     canvas[dst:dst + w * 4] = pixels[src:src + w * 4]
                 cropped_steps[label] = _write_png_rgba(common_w, common_h, bytes(canvas))
         steps_map: dict[str, str] = {}
