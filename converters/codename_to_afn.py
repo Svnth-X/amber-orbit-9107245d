@@ -1,4 +1,4 @@
-"""Offline, standard-library-only Codename -> Project: Afternight importer.
+"""Offline, standard-library-only Codename/Psych -> Project: Afternight importer.
 
     python converters/codename_to_afn.py convert PACK --output build/ImportedMod --id fnfmodtest
 
@@ -784,6 +784,458 @@ def _write_output(output: Path, artifacts: dict, mod_id: str, *, replace: bool) 
         shutil.rmtree(backup)
 
 
+def _psych_events(raw_events: Any, where: str) -> list[dict]:
+    events: list[dict] = []
+    for index, item in enumerate(_array(raw_events, where)):
+        location = f"{where}[{index}]"
+        if isinstance(item, dict) and "name" in item:
+            events.append({"time": _number(item.get("time"), f"{location}.time", minimum=0),
+                           "name": _text(item.get("name"), f"{location}.name", empty=True),
+                           "params": _array(item.get("params", []), f"{location}.params")})
+            continue
+        pair = _array(item, location)
+        if len(pair) < 2:
+            _fail(location, "Psych event entries must be [time, [[name, v1, v2], ...]]")
+        time = _number(pair[0], f"{location}[0]", minimum=0)
+        for inner_index, inner in enumerate(_array(pair[1], f"{location}[1]")):
+            values = _array(inner, f"{location}[1][{inner_index}]")
+            if not values:
+                _fail(f"{location}[1][{inner_index}]", "Psych event requires a name")
+            events.append({"time": time,
+                           "name": _text(values[0], f"{location}[1][{inner_index}][0]", empty=True),
+                           "params": list(values[1:])})
+    events.sort(key=lambda event: event["time"])
+    return events
+
+
+def convert_psych_chart(data: dict, events_data: Any = None, *, song_id: str | None = None,
+                        title: str | None = None, source: str = "<psych-chart>") -> tuple[dict, dict]:
+    """Convert one Psych Engine chart (data/<song>/<song>.json) without I/O.
+
+    Psych sections are already Afternight-shaped rows; this preserves them,
+    normalizes section durations (sectionBeats/lengthInSteps), translates
+    changeBPM sections into the native bpmChanges map, and flattens Psych
+    events (chart-embedded plus the sibling events.json) into pfnEvents.
+    """
+    _object(data, source)
+    _validate_tree(data, source)
+    song_obj = _object(data.get("song"), f"{source} song")
+    bpm = _number(song_obj.get("bpm"), f"{source} song.bpm", positive=True)
+    speed = _number(song_obj.get("speed", 2.5), f"{source} song.speed", positive=True)
+    song_id = song_id or slugify(str(song_obj.get("song", "song")))
+    title = _text(title if title is not None else song_obj.get("song", song_id), f"{source} title")
+    player1 = _text(song_obj.get("player1", ""), f"{source} song.player1", empty=True)
+    player2 = _text(song_obj.get("player2", ""), f"{source} song.player2", empty=True)
+
+    raw_events: list = []
+    chart_events = song_obj.get("events")
+    if chart_events:
+        raw_events.extend(_array(chart_events, f"{source} song.events"))
+    if events_data is not None:
+        _validate_tree(events_data, f"{source} events")
+        external = events_data
+        if isinstance(external, dict):
+            external_song = external.get("song")
+            external = external_song.get("events") if isinstance(external_song, dict) else external.get("events")
+        raw_events.extend(_array(external, f"{source} events"))
+    events = _psych_events(raw_events, f"{source} events")
+
+    sections_in = _array(song_obj.get("notes"), f"{source} song.notes")
+    if not sections_in:
+        _fail(source, "Psych chart has no sections")
+    out_sections: list[dict] = []
+    changes: list[dict] = []
+    all_rows: list[list] = []
+    warnings: list[dict] = []
+    current_bpm = bpm
+    effective_bpm = bpm
+    start_ms = 0.0
+    opponent_notes = 0
+    player_notes = 0
+    holds = 0
+    last_note_ms: Any = 0
+    last_sustain_end: Any = 0
+    for index, section in enumerate(sections_in):
+        where = f"{source} song.notes[{index}]"
+        _object(section, where)
+        if section.get("sectionBeats") is not None:
+            beats = _number(section.get("sectionBeats"), f"{where}.sectionBeats", positive=True)
+        elif section.get("lengthInSteps") is not None:
+            beats = _number(section.get("lengthInSteps"), f"{where}.lengthInSteps", positive=True) / 4
+            _number(beats, f"{where}.sectionBeats", positive=True)
+        else:
+            beats = 4
+        change_flag = section.get("changeBPM") is True
+        if change_flag:
+            new_bpm = _number(section.get("bpm"), f"{where}.bpm", positive=True)
+            if new_bpm != current_bpm:
+                changes.append({"startTime": round(start_ms, 3), "bpm": new_bpm})
+                if start_ms == 0:
+                    effective_bpm = new_bpm
+                current_bpm = new_bpm
+        must_hit = section.get("mustHitSection") is True
+        rows: list[list] = []
+        for row_index, row in enumerate(_array(section.get("sectionNotes", []), f"{where}.sectionNotes")):
+            row_where = f"{where}.sectionNotes[{row_index}]"
+            values = _array(row, row_where)
+            if len(values) < 3:
+                _fail(row_where, "Psych note rows must be [time, lane, sustainMs, optionalType]")
+            time = _number(values[0], f"{row_where}[0]", minimum=0)
+            lane = _integer(values[1], f"{row_where}[1] (lane)", 0, 7)
+            sustain = _number(values[2], f"{row_where}[2]", minimum=0)
+            _number(time + sustain, f"{row_where} sustain end", minimum=0)
+            out_row: list = [time, lane, sustain]
+            if len(values) > 3 and values[3] is not None:
+                out_row.append(_text(values[3], f"{row_where}[3]", empty=True) if isinstance(values[3], str)
+                               else str(values[3]))
+            rows.append(out_row)
+            all_rows.append(out_row)
+            is_opponent = (not must_hit and lane < 4) or (must_hit and lane >= 4)
+            if is_opponent:
+                opponent_notes += 1
+            else:
+                player_notes += 1
+            if sustain > 0:
+                holds += 1
+            last_note_ms = max(last_note_ms, time)
+            last_sustain_end = max(last_sustain_end, time + sustain)
+        out_section: dict[str, Any] = {"mustHitSection": must_hit, "sectionBeats": beats,
+                                       "sectionNotes": rows, "changeBPM": change_flag, "bpm": current_bpm}
+        if isinstance(section.get("altAnim"), bool):
+            out_section["altAnim"] = section["altAnim"]
+        if isinstance(section.get("gfSection"), bool):
+            out_section["gfSection"] = section["gfSection"]
+        if type(section.get("typeOfSection")) is int:
+            out_section["typeOfSection"] = section["typeOfSection"]
+        out_sections.append(out_section)
+        start_ms += beats * (60000 / current_bpm)
+    duration_ms = start_ms
+    _number(duration_ms, "total section duration in milliseconds", positive=True)
+    chart: dict[str, Any] = {
+        "song": {"song": song_id, "title": title, "bpm": effective_bpm, "speed": speed,
+                 "keyCount": 4, "playerKeyCount": 4, "players": 2,
+                 "notes": out_sections, "events": [], "camEvents": []},
+        "sliderVelocities": [{"startTime": 0, "multiplier": 1}],
+        "pfnEvents": events,
+    }
+    if changes:
+        chart["bpmChanges"] = changes
+    duplicates = _duplicate_report(all_rows, events)
+    if duplicates["noteLanes"]:
+        warnings.append({"code": "stacked-notes", "message": "Same-lane simultaneous notes were preserved; native Afternight may coalesce them."})
+    if duplicates["exactEvents"]:
+        warnings.append({"code": "duplicate-events", "message": "Exact duplicate events were preserved in source order."})
+    if any(count > 1 for count in Counter(change["startTime"] for change in changes).values()):
+        warnings.append({"code": "simultaneous-bpm-changes", "message": "All BPM changes are preserved; the last at a timestamp sets the following tempo."})
+    summaries = [
+        {"index": 0, "type": 0, "keyCount": 4, "role": "opponent",
+         "characters": [player2] if player2 else [], "vocalsSuffix": "", "noteCount": opponent_notes},
+        {"index": 1, "type": 1, "keyCount": 4, "role": "player",
+         "characters": [player1] if player1 else [], "vocalsSuffix": "", "noteCount": player_notes},
+    ]
+    report = {
+        "source": source, "sourceBpm": bpm, "effectiveBpm": effective_bpm,
+        "stats": {"opponentNotes": opponent_notes, "playerNotes": player_notes, "holds": holds,
+                  "lastNoteMs": last_note_ms, "lastSustainEndMs": last_sustain_end,
+                  "durationMs": duration_ms, "events": len(events),
+                  "duplicateTimestampGroups": len(duplicates["noteTimestamps"]),
+                  "stackedNoteGroups": len(duplicates["noteLanes"])},
+        "eventReport": _event_report(events), "duplicates": duplicates,
+        "sourceStrumLines": summaries, "warnings": warnings,
+    }
+    return chart, report
+
+
+def _is_psych_pack(source_path: Path) -> bool:
+    data_dir = source_path / "data"
+    if not data_dir.is_dir():
+        return False
+    for chart_path in sorted(data_dir.glob("*/*.json")):
+        if chart_path.name.casefold() == "events.json":
+            continue
+        try:
+            data = _read_json(chart_path)
+        except Exception:
+            continue
+        song = data.get("song") if isinstance(data, dict) else None
+        if isinstance(song, dict) and isinstance(song.get("notes"), list):
+            return True
+    return False
+
+
+def _psych_audio_for_song(audio_dir: Path, song_obj: dict, song_id: str, difficulty_id: str,
+                          sources: _Sources, artifacts: dict, warnings: list) -> list[dict]:
+    if not audio_dir.is_dir():
+        _fail(str(audio_dir), "required Psych audio directory is missing")
+    ext_priority = {".ogg": 0, ".mp3": 1, ".wav": 2, ".flac": 3}
+    by_stem: dict[str, Path] = {}
+    for path in sorted(audio_dir.iterdir(), key=lambda entry: entry.name.casefold()):
+        if not path.is_file() or path.suffix.casefold() not in ext_priority:
+            continue
+        stem = path.stem.casefold()
+        current = by_stem.get(stem)
+        if current is None or ext_priority[path.suffix.casefold()] < ext_priority[current.suffix.casefold()]:
+            if current is not None and current != path:
+                warnings.append({"code": "unselected-audio", "message": f"Duplicate audio stem {path.stem!r}; kept {path.name}, ignored {current.name}."})
+            by_stem[stem] = path
+        else:
+            warnings.append({"code": "unselected-audio", "message": f"Duplicate audio stem {path.stem!r}; kept {current.name}, ignored {path.name}."})
+    inst_path = next((by_stem[s] for s in sorted(by_stem) if s.startswith("inst")), None)
+    if inst_path is None:
+        _fail(str(audio_dir), "missing required instrumental (Inst.*) audio")
+    selected: dict[str, str] = {inst_path.stem.casefold(): "instrumental"}
+    player1 = str(song_obj.get("player1", "")).casefold()
+    player2 = str(song_obj.get("player2", "")).casefold()
+    player_aliases = {player1, "bf", "boyfriend", "player"} - {""}
+    opponent_aliases = {player2, "opponent", "opp", "enemy", "dad"} - {""}
+    for stem, path in sorted(by_stem.items()):
+        if not stem.startswith("voices"):
+            continue
+        suffix = stem[len("voices"):].strip("-_")
+        if stem == "voices":
+            role = "vocals"
+        elif suffix in player_aliases or "player" in suffix:
+            role = "player-vocals"
+        elif suffix in opponent_aliases or "opponent" in suffix or suffix == "opp":
+            role = "opponent-vocals"
+        else:
+            role = "vocals"
+            warnings.append({"code": "unassigned-vocal-stem", "message": f"{path.name} is retained as shared vocals; no unique side binding was found."})
+        selected[stem] = role
+    needs_voices = song_obj.get("needsVoices", True) is not False
+    if needs_voices and len(selected) == 1:
+        _fail(str(audio_dir), "chart needs voices but no vocal stems were found")
+    result: list[dict] = []
+    for stem, role in sorted(selected.items(), key=lambda item: (item[1] != "instrumental", item[0])):
+        path = by_stem[stem]
+        entry = sources.add(path)
+        destination = f"Audio/{song_id}/{path.name}"
+        existing = artifacts.get(destination)
+        if existing is not None and existing[1]["sha256"] != entry["sha256"]:
+            destination = f"Audio/{song_id}/{difficulty_id}/{path.name}"
+            if destination in artifacts and artifacts[destination][1]["sha256"] != entry["sha256"]:
+                _fail(str(path), "difficulty audio path collides with different source bytes")
+        artifacts[destination] = (path, entry)
+        result.append({"name": path.stem, "path": destination, "role": role, "volume": 1,
+                       "sha256": entry["sha256"], "bytes": entry["bytes"]})
+    return result
+
+
+def _psych_healthicon(source_path: Path, sources: _Sources, character: str) -> str:
+    if not character:
+        return ""
+    chars_dir = source_path / "characters"
+    if not chars_dir.is_dir():
+        return ""
+    wanted = f"{character}.json".casefold()
+    for path in chars_dir.iterdir():
+        if path.is_file() and path.name.casefold() == wanted:
+            try:
+                data = _object(sources.json(path), str(path))
+            except Exception:
+                return ""
+            value = data.get("healthicon")
+            return _text(value, f"{path} healthicon", empty=True) if isinstance(value, str) else ""
+    return ""
+
+
+def _convert_psych_pack(source_path: Path, output_path: Path, mod_id: str, *, replace: bool = False,
+                        title: str | None = None, version: str | None = None) -> dict:
+    if output_path.exists():
+        if not replace:
+            _fail(str(output_path), "output already exists; use --replace only for an unchanged importer-owned output")
+        _validate_owned_output(output_path, mod_id)
+    sources = _Sources(source_path)
+    pack_title = source_path.name
+    pack_version = "1"
+    pack_author = "Unknown artist"
+    pack_description: str | None = None
+    pack_json = source_path / "pack.json"
+    if pack_json.is_file():
+        pack_data = _object(sources.json(pack_json), str(pack_json))
+        if isinstance(pack_data.get("name"), str) and pack_data["name"]:
+            pack_title = pack_data["name"]
+        if isinstance(pack_data.get("version"), str) and pack_data["version"]:
+            pack_version = pack_data["version"]
+        if isinstance(pack_data.get("author"), str) and pack_data["author"]:
+            pack_author = pack_data["author"]
+        if isinstance(pack_data.get("description"), str) and pack_data["description"]:
+            pack_description = pack_data["description"]
+    artifacts: dict[str, Any] = {}
+    reports: list[dict] = []
+    catalog: list[dict] = []
+    warnings: list[dict] = [
+        {"code": "scripts-not-executed", "message": "Scripts are inventoried and hashed only. Arbitrary Lua/HScript behavior is not imported or executed."},
+        {"code": "psych-format", "message": "Psych Engine data charts were converted to marker-free Afternight charts; custom Lua events are preserved as pfnEvents data only."},
+        {"code": "visual-assets-not-imported", "message": "Stages, full character rigs, dialogue, shaders, custom events, and countdown presentation are not installed; stage/character names are provenance only. Song healthbar icons are imported as local assets."},
+        {"code": "local-only", "message": "Paths refer to local files; this import performs no uploads, publishing, network calls, or score submission."},
+    ]
+    songs_path = source_path / "songs"
+    audio_dirs = {p.name.casefold(): p for p in songs_path.iterdir() if p.is_dir()} if songs_path.is_dir() else {}
+    # Psych health icons: images/icons/icon-<name>.png (or <name>.png).
+    icons_map: dict[str, str] = {}
+    icon_sizes: dict[str, tuple[int, int]] = {}
+    icons_dir = source_path / "images" / "icons"
+    if icons_dir.is_dir():
+        for icon_file in sorted((p for p in icons_dir.iterdir() if p.is_file() and p.suffix.casefold() == ".png"),
+                                key=lambda p: p.name.casefold()):
+            key = icon_file.stem
+            for prefix in ("icon-", "icon_"):
+                if key.casefold().startswith(prefix):
+                    key = key[len(prefix):]
+                    break
+            destination = f"Assets/Icons/{key}.png"
+            artifacts[destination] = (icon_file, sources.add(icon_file))
+            icons_map[key] = destination
+            size = _png_size(icon_file)
+            if size is not None:
+                icon_sizes[destination] = size
+    lower_icons = {name.casefold(): dest for name, dest in icons_map.items()}
+    data_dir = source_path / "data"
+    song_ids: set[str] = set()
+    for song_data_dir in sorted((p for p in data_dir.iterdir() if p.is_dir()), key=lambda p: p.name.casefold()):
+        chart_files: list[Path] = []
+        # Base chart first so song title/icon/audio come from the normal chart,
+        # not a variant sitting next to it.
+        ordered_paths = sorted(song_data_dir.glob("*.json"),
+                               key=lambda p: (0 if p.stem.casefold() == song_data_dir.name.casefold() else 1,
+                                              p.name.casefold()))
+        for path in ordered_paths:
+            if path.name.casefold() == "events.json":
+                continue
+            parsed = sources.json(path)
+            parsed_song = parsed.get("song") if isinstance(parsed, dict) else None
+            if isinstance(parsed_song, dict) and isinstance(parsed_song.get("notes"), list):
+                chart_files.append(path)
+        if not chart_files:
+            warnings.append({"code": "directory-without-charts", "song": song_data_dir.name,
+                             "message": "No Psych chart JSON was found; this directory was not treated as a song."})
+            continue
+        audio_dir = audio_dirs.get(song_data_dir.name.casefold())
+        if audio_dir is None:
+            warnings.append({"code": "psych-no-audio", "song": song_data_dir.name,
+                             "message": "No matching songs/ audio folder; chart cannot be played locally and was skipped."})
+            continue
+        song_id = slugify(song_data_dir.name)
+        if song_id in song_ids:
+            _fail(str(song_data_dir), f"song id collision after slug normalization: {song_id}")
+        song_ids.add(song_id)
+        events_path = song_data_dir / "events.json"
+        events_data = sources.json(events_path) if events_path.is_file() else None
+        difficulties: list[dict] = []
+        difficulty_ids: set[str] = set()
+        song_title: str | None = None
+        song_bpm: Any = None
+        song_stage = ""
+        song_icon_name = ""
+        song_icon_dest: str | None = None
+        for chart_path in chart_files:
+            stem = chart_path.stem
+            base = song_data_dir.name.casefold()
+            if stem.casefold() == base:
+                difficulty_id = "normal"
+            elif stem.casefold().startswith(base + "-"):
+                difficulty_id = slugify(stem[len(base) + 1:]) or "normal"
+            else:
+                difficulty_id = slugify(stem)
+            if difficulty_id in difficulty_ids:
+                _fail(str(chart_path), f"difficulty id collision: {difficulty_id}")
+            difficulty_ids.add(difficulty_id)
+            chart_json = sources.json(chart_path)
+            song_obj = _object(chart_json.get("song"), f"{chart_path} song")
+            relative_chart = chart_path.relative_to(source_path).as_posix()
+            chart, report = convert_psych_chart(chart_json, events_data, song_id=song_id, source=relative_chart)
+            audio = _psych_audio_for_song(audio_dir, song_obj, song_id, difficulty_id, sources, artifacts, report["warnings"])
+            chart_name = f"Charts/{song_id}.{difficulty_id}.json"
+            chart_bytes = _json_bytes(chart)
+            artifacts[chart_name] = chart_bytes
+            player1 = _text(song_obj.get("player1", ""), f"{chart_path} player1", empty=True)
+            player2 = _text(song_obj.get("player2", ""), f"{chart_path} player2", empty=True)
+            healthicon = _psych_healthicon(source_path, sources, player2)
+            icon_name_used = healthicon or player2
+            icon_candidates: list[str] = []
+            for candidate in (healthicon, player2):
+                if candidate:
+                    icon_candidates.append(candidate)
+                    for prefix in ("icon-", "icon_"):
+                        if candidate.casefold().startswith(prefix):
+                            icon_candidates.append(candidate[len(prefix):])
+            icon_dest = next((lower_icons[c.casefold()] for c in icon_candidates if c.casefold() in lower_icons), None)
+            difficulty: dict[str, Any] = {
+                "id": difficulty_id, "name": difficulty_id, "chart": chart_name, "audio": audio,
+                "stats": report["stats"], "stage": str(song_obj.get("stage", "")) if isinstance(song_obj.get("stage", ""), str) else "",
+                "bpm": chart["song"]["bpm"], "sourceBpm": report["sourceBpm"],
+                "eventReport": report["eventReport"], "sourceStrumLines": report["sourceStrumLines"],
+                "sourceChars": [{"side": "L", "characters": [player2] if player2 else []},
+                                {"side": "R", "characters": [player1] if player1 else []}],
+                "source": relative_chart, "sha256": hashlib.sha256(chart_bytes).hexdigest(),
+                "sourceSha256": sources.files[relative_chart]["sha256"], "warnings": report["warnings"],
+            }
+            if icon_name_used:
+                difficulty["icon"] = icon_name_used
+            if icon_dest is not None:
+                difficulty["iconPath"] = icon_dest
+                if icon_dest in icon_sizes:
+                    difficulty["iconWidth"], difficulty["iconHeight"] = icon_sizes[icon_dest]
+            if not difficulties:
+                song_title = chart["song"]["title"]
+                song_bpm = chart["song"]["bpm"]
+                song_stage = difficulty["stage"]
+                song_icon_name = icon_name_used
+                song_icon_dest = icon_dest
+            difficulties.append(difficulty)
+            report.update(song=song_id, difficulty=difficulty_id, chart=chart_name)
+            reports.append(report)
+        if not difficulties:
+            continue
+        song: dict[str, Any] = {"id": song_id, "title": song_title or song_data_dir.name, "artist": pack_author,
+                                "bpm": song_bpm, "sourceBpm": song_bpm, "stage": song_stage, "stageImported": False,
+                                "sourceName": song_data_dir.name, "sourceMetadata": difficulties[0]["source"],
+                                "difficulties": difficulties, "audio": difficulties[0]["audio"]}
+        if song_icon_name:
+            song["icon"] = song_icon_name
+        if song_icon_dest is not None:
+            song["iconPath"] = song_icon_dest
+            if song_icon_dest in icon_sizes:
+                song["iconWidth"], song["iconHeight"] = icon_sizes[song_icon_dest]
+        catalog.append(song)
+    if not catalog:
+        _fail(str(source_path), "no importable Psych songs (chart plus matching audio) were found")
+    scripts = []
+    for path in sorted((path for path in source_path.rglob("*") if path.is_file() and path.suffix.casefold() in SCRIPT_EXTENSIONS), key=lambda path: path.relative_to(source_path).as_posix()):
+        scripts.append({**sources.add(path), "status": "not-executed", "imported": False})
+    manifest: dict[str, Any] = {"schema": SCHEMA, "id": mod_id,
+                                "title": _text(title if title is not None else pack_title, "mod title"),
+                                "version": _text(version if version is not None else pack_version, "mod version"),
+                                "artist": pack_author, "songs": catalog, "scripts": scripts,
+                                "report": "import-report.json", "warnings": warnings,
+                                "offsetPolicy": {"chartTimes": "milliseconds", "audioStartMs": 0, "afnOffset": "absent"},
+                                "eventPolicy": {"native": [], "supportedPorts": ["Play Animation"],
+                                                "supportedScriptCalls": {}, "portedByConverter": [],
+                                                "unknown": "preserved and reported unsupported"},
+                                "provenance": {"sourceFormat": "PsychEngine", "sourcePack": source_path.name,
+                                               "converter": CONVERTER, "converterVersion": CONVERTER_VERSION}}
+    if pack_description:
+        manifest["description"] = pack_description
+    if icons_map:
+        manifest["icons"] = icons_map
+    pack_icon = source_path / "pack.png"
+    if pack_icon.is_file():
+        artifacts["Assets/icon.png"] = (pack_icon, sources.add(pack_icon))
+        manifest["icon"] = "Assets/icon.png"
+    provenance_files = [sources.files[name] for name in sorted(sources.files)]
+    manifest["provenance"]["files"] = provenance_files
+    manifest["provenance"]["sha256"] = hashlib.sha256(_json_bytes(provenance_files)).hexdigest()
+    artifacts["manifest.json"] = _json_bytes(manifest)
+    artifacts["import-report.json"] = _json_bytes({"schema": "pfn-import-report/1", "modId": mod_id,
+                                                   "charts": reports, "warnings": warnings,
+                                                   "summary": {"songs": len(catalog), "charts": len(reports), "scriptsNotExecuted": len(scripts),
+                                                               "opponentNotes": sum(row["stats"]["opponentNotes"] for row in reports),
+                                                               "playerNotes": sum(row["stats"]["playerNotes"] for row in reports)}})
+    _write_output(output_path, artifacts, mod_id, replace=replace)
+    return manifest
+
+
 def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace: bool = False,
                  title: str | None = None, version: str | None = None) -> dict:
     """Build an import transactionally; --replace accepts only verified own output."""
@@ -797,6 +1249,8 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
     output_path = output_path.resolve()
     if source_path == output_path or source_path.is_relative_to(output_path) or output_path.is_relative_to(source_path):
         _fail("paths", "source and output must not overlap; input files are never overwritten")
+    if _is_psych_pack(source_path):
+        return _convert_psych_pack(source_path, output_path, mod_id, replace=replace, title=title, version=version)
     songs_path = source_path / "songs"
     if not songs_path.is_dir():
         _fail(str(source_path), "expected a Codename pack root containing songs/")

@@ -461,6 +461,83 @@ class PackConversionTests(unittest.TestCase):
         self.assertEqual(third.returncode, 0, third.stderr)
 
 
+def write_psych_pack(root):
+    pack = root / "psychpack"
+    (pack / "data" / "testsong").mkdir(parents=True)
+    (pack / "songs" / "testsong").mkdir(parents=True)
+    (pack / "characters").mkdir(parents=True)
+    (pack / "images" / "icons").mkdir(parents=True)
+    (pack / "pack.json").write_text(json.dumps(
+        {"name": "Psych Fixture", "author": "Fixture Artist", "version": "3"}), encoding="utf-8")
+    chart = {"song": {
+        "song": "testsong", "bpm": 120, "speed": 2.5, "player1": "bf", "player2": "opp",
+        "gfVersion": "gf", "stage": "stage", "needsVoices": True,
+        "notes": [
+            {"lengthInSteps": 16, "mustHitSection": False,
+             "sectionNotes": [[0, 0, 0], [500, 5, 250]]},
+            {"lengthInSteps": 16, "mustHitSection": True, "changeBPM": True, "bpm": 60,
+             "sectionNotes": [[2000, 1, 0], [2500, 6, 0]]},
+        ],
+        "events": [],
+    }}
+    (pack / "data" / "testsong" / "testsong.json").write_text(json.dumps(chart), encoding="utf-8")
+    (pack / "data" / "testsong" / "events.json").write_text(json.dumps(
+        {"song": {"events": [[1000, [["Play Animation", "bf", "hey"]]]]}}), encoding="utf-8")
+    (pack / "data" / "testsong" / "script.lua").write_bytes(b"-- fixture script; must not be copied or executed\n")
+    (pack / "characters" / "opp.json").write_text(json.dumps({"healthicon": "icon-opp"}), encoding="utf-8")
+    (pack / "images" / "icons" / "icon-opp.png").write_bytes(b"fake-png-bytes")
+    for name in ("Inst.ogg", "Voices-Player.ogg", "Voices-Opponent.ogg"):
+        (pack / "songs" / "testsong" / name).write_bytes(b"fixture-audio:" + name.encode())
+    return pack
+
+
+class PsychPackTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="pfn-psych-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.output = self.root / "output"
+
+    def test_psych_chart_bpm_change_and_events(self):
+        chart = {"song": {"song": "x", "bpm": 120, "speed": 2,
+                          "notes": [
+                              {"lengthInSteps": 16, "mustHitSection": False,
+                               "sectionNotes": [[0, 0, 0]]},
+                              {"sectionBeats": 4, "mustHitSection": True, "changeBPM": True, "bpm": 60,
+                               "sectionNotes": [[2000, 1, 0]]},
+                          ], "events": []}}
+        result, report = IMPORTER.convert_psych_chart(
+            chart, {"song": {"events": [[500, [["Play Animation", "bf", "hey"]]]]}}, song_id="x")
+        self.assertEqual(result["bpmChanges"], [{"startTime": 2000.0, "bpm": 60}])
+        self.assertEqual(result["song"]["notes"][0]["sectionBeats"], 4.0)
+        self.assertNotIn("lengthInSteps", result["song"]["notes"][0])
+        self.assertEqual(result["pfnEvents"], [{"time": 500, "name": "Play Animation", "params": ["bf", "hey"]}])
+        self.assertEqual(report["stats"]["opponentNotes"], 1)
+        self.assertEqual(report["stats"]["playerNotes"], 1)
+
+    def test_psych_pack_conversion(self):
+        pack = write_psych_pack(self.root)
+        manifest = IMPORTER.convert_pack(pack, self.output, "psychfixture")
+        self.assertEqual(manifest["schema"], "pfn-mod/1")
+        self.assertEqual(manifest["title"], "Psych Fixture")
+        self.assertEqual(len(manifest["songs"]), 1)
+        song = manifest["songs"][0]
+        self.assertEqual(song["id"], "testsong")
+        self.assertEqual(song["icon"], "icon-opp")
+        self.assertEqual(song["iconPath"], "Assets/Icons/opp.png")
+        difficulty = song["difficulties"][0]
+        self.assertEqual(difficulty["id"], "normal")
+        audio = {item["name"]: item["role"] for item in difficulty["audio"]}
+        self.assertEqual(audio, {"Inst": "instrumental", "Voices-Player": "player-vocals",
+                                 "Voices-Opponent": "opponent-vocals"})
+        converted = read_json(self.output / difficulty["chart"])
+        self.assertEqual(converted["bpmChanges"], [{"startTime": 2000.0, "bpm": 60}])
+        self.assertEqual(converted["pfnEvents"][0]["name"], "Play Animation")
+        self.assertEqual(len(manifest["scripts"]), 1)
+        self.assertEqual(manifest["scripts"][0]["status"], "not-executed")
+        self.assertFalse(list(self.output.rglob("*.lua")))
+
+
 PACK = ROOT / "FNFModTest (Uses Codename Engine)"
 SUMMARY = ROOT / "evidence" / "supplied-pack-summary.csv"
 
