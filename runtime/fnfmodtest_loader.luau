@@ -77,6 +77,8 @@ local M: any = {
 
 local activeCtx: any = nil
 local manifestCache: any = nil
+local suppressSelectorReopen = false
+local reopenSoloSelector: any = nil
 
 local function countKeys(t: any): number
 	if type(t) ~= "table" then
@@ -490,7 +492,15 @@ local function ensureDifficultyType(refs: any, name: string): (boolean, string)
 end
 
 local function buildRegistryEntry(refs: any, manifest: any): any
-	local entry: any = { Songs = {}, Metadata = { SkipCountdown = true }, __pfnOwned = true }
+	local hasCountdown = type(rawget(manifest, "countdown")) == "table"
+	local entry: any = {
+		Songs = {},
+		Metadata = {
+			SkipCountdown = not hasCountdown,
+			Countdown = hasCountdown and "PFNCountdown" or nil,
+		},
+		__pfnOwned = true,
+	}
 	local songs = rawget(manifest, "songs")
 	for i, song in ipairs(songs) do
 		if type(song) == "table" then
@@ -509,7 +519,10 @@ local function buildRegistryEntry(refs: any, manifest: any): any
 			addName(rawget(song, "title"))
 			addName(rawget(song, "sourceName"))
 
-			local songEntry: any = { SkipCountdown = true }
+			local songEntry: any = {
+				SkipCountdown = not hasCountdown,
+				Countdown = hasCountdown and "PFNCountdown" or nil,
+			}
 			for _, name in ipairs(names) do
 				if rawget(entry.Songs, name) == nil then
 					rawset(entry.Songs, name, songEntry)
@@ -521,7 +534,10 @@ local function buildRegistryEntry(refs: any, manifest: any): any
 				for _, d in diffs do
 					if type(d) == "table" then
 						local key = canonicalDiffName(refs, d)
-						local diffEntry: any = { SkipCountdown = true }
+						local diffEntry: any = {
+							SkipCountdown = not hasCountdown,
+							Countdown = hasCountdown and "PFNCountdown" or nil,
+						}
 						for _, name in ipairs(names) do
 							local diffKey = name .. "-" .. key
 							if rawget(entry.Songs, diffKey) == nil then
@@ -536,8 +552,7 @@ local function buildRegistryEntry(refs: any, manifest: any): any
 	return entry
 end
 
-local function loadCategoryIcon(basePath: string, manifest: any): any
-	local rel = rawget(manifest, "icon")
+local function loadLocalContent(basePath: string, rel: any): any
 	if not isSafeRel(rel) or type(getcustomassetFn) ~= "function" then
 		return nil
 	end
@@ -556,6 +571,46 @@ local function loadCategoryIcon(basePath: string, manifest: any): any
 		isContent = typeof(content) == "Content"
 	end)
 	return isContent and content or nil
+end
+
+local function loadCategoryIcon(basePath: string, manifest: any): any
+	return loadLocalContent(basePath, rawget(manifest, "icon"))
+end
+
+local function songIconRel(song: any, diffEntry: any): any
+	local rel = diffEntry ~= nil and rawget(diffEntry, "iconPath") or nil
+	if rel == nil and type(song) == "table" then
+		rel = rawget(song, "iconPath")
+	end
+	return rel
+end
+
+local function loadSongIcon(basePath: string, song: any, diffEntry: any, fallback: any): any
+	local content = loadLocalContent(basePath, songIconRel(song, diffEntry))
+	return content or fallback
+end
+
+local function opponentIconMeta(basePath: string, song: any, diffEntry: any, botSide: string): any
+	local rel = songIconRel(song, diffEntry)
+	local content = loadLocalContent(basePath, rel)
+	if content == nil then
+		return nil
+	end
+	local w = tonumber(diffEntry ~= nil and rawget(diffEntry, "iconWidth") or rawget(song, "iconWidth")) or 150
+	local h = tonumber(diffEntry ~= nil and rawget(diffEntry, "iconHeight") or rawget(song, "iconHeight")) or 150
+	if w <= 0 then
+		w = 150
+	end
+	if h <= 0 then
+		h = 150
+	end
+	return {
+		Asset = content,
+		Size = Vector2.new(w, h),
+		IconCount = 1,
+		Facing = botSide == "L" and "L" or "R",
+		FlipAutomatically = true,
+	}
 end
 
 -- ---------------------------------------------------------------------------
@@ -1210,12 +1265,16 @@ local function restoreTempSettings(ctx: any): boolean
 	rawset(dataTable, "MedalAutoclip", saved.MedalAutoclip)
 	rawset(dataTable, "AutomaticBotplay", saved.AutomaticBotplay)
 	rawset(dataTable, "SVChanges", saved.SVChanges)
+	rawset(dataTable, "OpponentIcon", saved.OpponentIcon)
+	rawset(dataTable, "OpponentIconPack", saved.OpponentIconPack)
 	ctx.settingsRestored = true
 	return rawget(dataTable, "FakeOpponentInput") == saved.FakeOpponentInput
 		and rawget(dataTable, "DisableOpponentStrums") == saved.DisableOpponentStrums
 		and rawget(dataTable, "MedalAutoclip") == saved.MedalAutoclip
 		and rawget(dataTable, "AutomaticBotplay") == saved.AutomaticBotplay
 		and rawget(dataTable, "SVChanges") == saved.SVChanges
+		and rawget(dataTable, "OpponentIcon") == saved.OpponentIcon
+		and rawget(dataTable, "OpponentIconPack") == saved.OpponentIconPack
 end
 
 local function doTeardown(ctx: any): any
@@ -1330,6 +1389,24 @@ local function doTeardown(ctx: any): any
 			end
 		end
 	end)
+	step("countdown-assets", function()
+		if ctx.countdownFolder ~= nil then
+			ctx.countdownFolder:Destroy()
+			ctx.countdownFolder = nil
+		end
+		if ctx.countdownRoot ~= nil and ctx.countdownRootCreated then
+			if #ctx.countdownRoot:GetChildren() == 0 then
+				ctx.countdownRoot:Destroy()
+			end
+			ctx.countdownRoot = nil
+		end
+		if ctx.countdownContainer ~= nil and ctx.countdownContainerCreated then
+			if #ctx.countdownContainer:GetChildren() == 0 then
+				ctx.countdownContainer:Destroy()
+			end
+			ctx.countdownContainer = nil
+		end
+	end)
 	step("holder", function()
 		local holder = ctx.holder
 		if holder ~= nil then
@@ -1385,6 +1462,13 @@ function M.stop()
 		activeCtx = nil
 		M.playing = false
 		rep.stage = "stopped"
+		if not suppressSelectorReopen and type(reopenSoloSelector) == "function" then
+			local okReopen, errReopen = reopenSoloSelector(ctx)
+			rep.reopenedSelector = okReopen
+			if not okReopen then
+				rep.reopenErr = errReopen
+			end
+		end
 	else
 		rep.stage = "cleanup-incomplete"
 		rep.err = "one or more cleanup steps failed; stop() may be retried"
@@ -1428,6 +1512,15 @@ local function watcherLoop(ctx: any)
 			-- teardown then waits out clearUp's delayed audio unload.
 			ctx.rep.stage = ok and "ended-results" or "end-failed-stop-required"
 			M.lastReport = ctx.rep
+			if ok then
+				-- Brief results grace, then auto-clean and reopen the solo
+				-- selector so another song can be picked without a restart.
+				task.delay(3, function()
+					if activeCtx == ctx then
+						M.stop()
+					end
+				end)
+			end
 			break
 		end
 	end
@@ -1611,6 +1704,7 @@ local function findSoloStageContext(refs: any): (any, string?, any)
 								stage = stage,
 								stageIndex = stageIndex,
 								spot = spot.Name,
+								spotInstance = spot,
 								side = spotSide,
 								dist = (p - hrp.Position).Magnitude,
 								singleplayerAttr = singleAttr,
@@ -1681,6 +1775,174 @@ local function buildChartSource(chartJson: string): string
 		i = j + 1
 	end
 	return "return " .. table.concat(parts, " .. ")
+end
+
+reopenSoloSelector = function(ctx: any): (boolean, string?)
+	local refs = ctx.refs
+	if type(refs) ~= "table" then
+		return false, "no refs"
+	end
+	local selector = refs.selector
+	local nf = refs.networkFunctions
+	local listeners = type(nf) == "table" and rawget(nf, "remoteListen") or nil
+	local handler = type(listeners) == "table" and rawget(listeners, "SetSongSelector") or nil
+	if type(handler) ~= "function" or type(selector) ~= "table" then
+		return false, "SetSongSelector unavailable"
+	end
+	local localPlayer = game:GetService("Players").LocalPlayer
+	local character = localPlayer ~= nil and localPlayer.Character or nil
+	local hrp = nil
+	if character ~= nil then
+		hrp = character:FindFirstChild("HumanoidRootPart") or character:FindFirstChildOfClass("BasePart")
+	end
+	if hrp == nil then
+		return false, "no character"
+	end
+	local spotPos = ctx.soloSpotInstance ~= nil and instancePosition(ctx.soloSpotInstance) or nil
+	if spotPos == nil or (spotPos - hrp.Position).Magnitude > SOLO_SPOT_MAX_DIST then
+		return false, "player no longer on the solo spot"
+	end
+	local cameraForShow: any = workspace.CurrentCamera
+	if ctx.soloStage ~= nil then
+		local cams = ctx.soloStage:FindFirstChild("Cameras")
+		local camPart = cams ~= nil and cams:FindFirstChild("Camera") or nil
+		if camPart ~= nil and camPart:IsA("BasePart") then
+			cameraForShow = camPart
+		end
+	end
+	if cameraForShow == nil then
+		return false, "no camera for selector"
+	end
+	local playersTable: any = { L = {}, R = {} }
+	if ctx.soloSide == "L" or ctx.soloSide == "R" then
+		playersTable[ctx.soloSide][1] = localPlayer
+	end
+	local ok, err =
+		pcall(handler, true, true, { Cameras = { Camera = cameraForShow } }, ctx.soloSide, true, playersTable)
+	return ok, ok and nil or tostring(err)
+end
+
+local function installCountdownAssets(ctx: any, basePath: string, manifest: any): (boolean, string?)
+	local countdown = rawget(manifest, "countdown")
+	if type(countdown) ~= "table" then
+		return true, nil
+	end
+	if type(getcustomassetFn) ~= "function" then
+		return false, "getcustomasset unavailable"
+	end
+	local localPlayer = game:GetService("Players").LocalPlayer
+	if localPlayer == nil then
+		return false, "LocalPlayer unavailable"
+	end
+	local atlasRel = rawget(countdown, "afternightXml") == nil and rawget(countdown, "atlas")
+		or rawget(countdown, "atlas")
+	local xmlRel = rawget(countdown, "afternightXml") or rawget(countdown, "xml")
+	if not isSafeRel(atlasRel) or not isSafeRel(xmlRel) then
+		return false, "unsafe countdown asset path"
+	end
+	local okAtlas, atlasUri = pcall(getcustomassetFn, joinPath(basePath, atlasRel))
+	if not okAtlas or type(atlasUri) ~= "string" or atlasUri == "" then
+		return false, "countdown atlas getcustomasset failed: " .. tostring(atlasUri)
+	end
+	local okXml, xmlText = readWorkspaceText(joinPath(basePath, xmlRel))
+	if not okXml then
+		return false, "countdown xml read failed: " .. tostring(xmlText)
+	end
+	local sounds = rawget(countdown, "sounds")
+	if type(sounds) ~= "table" then
+		return false, "countdown sounds missing in manifest"
+	end
+	local gui = localPlayer:FindFirstChild("PlayerGui")
+	if gui == nil then
+		return false, "PlayerGui unavailable"
+	end
+	local container = gui:FindFirstChild("__AssetContainer")
+	ctx.countdownContainerCreated = false
+	if container == nil then
+		container = Instance.new("ScreenGui")
+		container.Name = "__AssetContainer"
+		container.ResetOnSpawn = false
+		container.Parent = gui
+		ctx.countdownContainerCreated = true
+	end
+	ctx.countdownContainer = container
+	local root = container:FindFirstChild("Countdowns")
+	ctx.countdownRootCreated = false
+	if root == nil then
+		root = Instance.new("Folder")
+		root.Name = "Countdowns"
+		root.Parent = container
+		ctx.countdownRootCreated = true
+	end
+	ctx.countdownRoot = root
+	local existing = root:FindFirstChild("PFNCountdown")
+	if existing ~= nil then
+		existing:Destroy()
+	end
+	local folder = Instance.new("Folder")
+	folder.Name = "PFNCountdown"
+	folder:SetAttribute("Scale", 0.45)
+	ctx.countdownFolder = folder
+	local steps = {
+		{ "Three", "three", "3" },
+		{ "Two", "two", "2" },
+		{ "One", "one", "1" },
+		{ "Go", "go", "Go" },
+	}
+	local stepsMap = rawget(countdown, "steps")
+	for _, step in ipairs(steps) do
+		local stepName = step[1]
+		local soundKey = step[2]
+		local soundName = step[3]
+		local value = Instance.new("StringValue")
+		value.Name = stepName
+		value:SetAttribute("Factor", 1)
+		value.Parent = folder
+		local stepRel = type(stepsMap) == "table" and rawget(stepsMap, soundKey) or nil
+		if isSafeRel(stepRel) then
+			-- Static cropped GF frame: Afternight's non-sprite countdown path.
+			-- (XML sprite modules created by the executor fail to require
+			-- from the game thread in Frost, so steps are preferred.)
+			local okUri, uri = pcall(getcustomassetFn, joinPath(basePath, stepRel))
+			if not okUri or type(uri) ~= "string" or uri == "" then
+				return false, "countdown step getcustomasset failed for " .. tostring(soundKey)
+			end
+			value.Value = uri
+		else
+			value.Value = atlasUri
+			local xmlMod = Instance.new("ModuleScript")
+			xmlMod.Name = "XML"
+			local okSrc, errSrc = pcall(function()
+				xmlMod.Source = "return " .. string.format("%q", xmlText)
+			end)
+			if not okSrc then
+				return false, "countdown xml source failed: " .. tostring(errSrc)
+			end
+			xmlMod.Parent = value
+		end
+	end
+	local audioFolder = Instance.new("Folder")
+	audioFolder.Name = "Audio"
+	audioFolder.Parent = folder
+	for _, step in ipairs(steps) do
+		local soundKey = step[2]
+		local soundName = step[3]
+		local rel = rawget(sounds, soundKey)
+		if not isSafeRel(rel) then
+			return false, "unsafe countdown sound path for " .. tostring(soundKey)
+		end
+		local okUri, uri = pcall(getcustomassetFn, joinPath(basePath, rel))
+		if not okUri or type(uri) ~= "string" or uri == "" then
+			return false, "countdown sound getcustomasset failed for " .. tostring(soundKey)
+		end
+		local sound = Instance.new("Sound")
+		sound.Name = soundName
+		sound.SoundId = uri
+		sound.Volume = 1
+		sound.Parent = audioFolder
+	end
+	folder.Parent = root
+	return true, nil
 end
 
 local function hideSongSelectorForPlay(ctx: any): (boolean, string?)
@@ -1757,10 +2019,21 @@ end
 startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 	local rep: any = { stage = "init", ok = false, gates = {} }
 	if activeCtx ~= nil then
-		rep.stage = "already-playing"
-		rep.err = "a local song is already loading/playing; call stop() first"
-		M.lastReport = rep
-		return rep
+		if activeCtx.phase == "ended" then
+			local stopRep = M.stop()
+			rep.previousEndedCleanup = stopRep
+			if not stopRep.ok then
+				rep.stage = "cleanup-incomplete"
+				rep.err = "previous finished run could not be cleaned up; call stop()"
+				M.lastReport = rep
+				return rep
+			end
+		else
+			rep.stage = "already-playing"
+			rep.err = "a local song is already loading/playing; call stop() first"
+			M.lastReport = rep
+			return rep
+		end
 	end
 	local basePath = M._basePath
 	local modName = M._modName
@@ -1900,6 +2173,9 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 		M.lastReport = rep
 		return rep
 	end
+	local botSide = soloStage.side == "L" and "R" or "L"
+	local opponentIcon = opponentIconMeta(basePath, song, diffEntry, botSide)
+	rep.opponentIcon = opponentIcon ~= nil
 
 	local ctx: any = {
 		refs = refs,
@@ -1917,6 +2193,8 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 		soloStage = soloStage.stage,
 		soloSide = soloStage.side,
 		soloSpot = soloStage.spot,
+		soloSpotInstance = soloStage.spotInstance,
+		opponentIconMeta = opponentIcon,
 		prevAudio = nil,
 		registryKey = songKey .. "-" .. diffKey,
 		chartMod = nil,
@@ -1958,6 +2236,13 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 		if teardown.ok then
 			activeCtx = nil
 			M.playing = false
+			if not suppressSelectorReopen and type(reopenSoloSelector) == "function" then
+				local okReopen, errReopen = reopenSoloSelector(ctx)
+				rep.reopenedSelector = okReopen
+				if not okReopen then
+					rep.reopenErr = errReopen
+				end
+			end
 		else
 			rep.stage = "cleanup-incomplete"
 		end
@@ -1987,13 +2272,20 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 			MedalAutoclip = rawget(dataTable, "MedalAutoclip"),
 			AutomaticBotplay = rawget(dataTable, "AutomaticBotplay"),
 			SVChanges = rawget(dataTable, "SVChanges"),
+			OpponentIcon = rawget(dataTable, "OpponentIcon"),
+			OpponentIconPack = rawget(dataTable, "OpponentIconPack"),
 		}
 		ctx.settingsApplied = true
 		rawset(dataTable, "FakeOpponentInput", true)
-		rawset(dataTable, "DisableOpponentStrums", true)
+		-- Show the bot side like native solo: opponent receptors/notes visible.
+		rawset(dataTable, "DisableOpponentStrums", false)
 		rawset(dataTable, "MedalAutoclip", false)
 		rawset(dataTable, "AutomaticBotplay", false)
 		rawset(dataTable, "SVChanges", true)
+		if ctx.opponentIconMeta ~= nil then
+			rawset(dataTable, "OpponentIcon", ctx.opponentIconMeta)
+			rawset(dataTable, "OpponentIconPack", nil)
+		end
 	end
 
 	-- Loading pre-flip with empty sides avoids the LoadingScreen overhead
@@ -2100,6 +2392,12 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 		end
 		ctx.prevAudio = rawget(entry, "Audio")
 		rawset(entry, "Audio", audioInfo)
+	end
+
+	local okCountdown, errCountdown = installCountdownAssets(ctx, basePath, manifest)
+	rep.countdownInstalled = okCountdown
+	if not okCountdown then
+		return abort("countdown-assets-failed", errCountdown)
 	end
 
 	rep.stage = "loading"
@@ -2416,6 +2714,7 @@ function M.install(opts: any)
 					end
 				end
 				local displayName = tostring(rawget(song, "title") or songIdOf(song, i))
+				local firstDiff = type(diffs) == "table" and diffs[1] or nil
 				table.insert(catSongs, {
 					name = displayName,
 					pfnId = songIdOf(song, i),
@@ -2423,7 +2722,7 @@ function M.install(opts: any)
 					credits = tostring(rawget(manifest, "artist") or ""),
 					color = importColor,
 					prefix = "",
-					icon = categoryIcon,
+					icon = loadSongIcon(basePath, song, firstDiff, categoryIcon),
 				})
 			end
 		end
@@ -2488,7 +2787,9 @@ function M.uninstall()
 		return rep
 	end
 	if activeCtx ~= nil then
+		suppressSelectorReopen = true
 		local stopRep = M.stop()
+		suppressSelectorReopen = false
 		rep.stop = stopRep
 		if not stopRep.ok then
 			rep.stage = "cleanup-incomplete"

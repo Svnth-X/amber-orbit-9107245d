@@ -3,8 +3,9 @@
     python converters/codename_to_afn.py convert PACK --output build/ImportedMod --id fnfmodtest
 
 The pfn-mod/1 manifest uses paths relative to the output directory. Audio is
-copied byte for byte; scripts, stages, and character assets are never executed
-or installed. A chart has no Codename/Psych format markers. All original events
+copied byte for byte; scripts, stages, and full character rigs are never
+executed or installed. Song healthbar icons and the countdown-gf atlas/sounds
+are copied as local assets. A chart has no Codename/Psych format markers. All original events
 are data in top-level pfnEvents; only BPM Change also becomes native bpmChanges.
 Camera and other event ports belong to the local runtime consuming the manifest.
 
@@ -25,16 +26,18 @@ import math
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import struct
 import sys
 import tempfile
 import unicodedata
+import zlib
 from collections import Counter, defaultdict
 from typing import Any
 
 
 SCHEMA = "pfn-mod/1"
 CONVERTER = "codename_to_afn.py"
-CONVERTER_VERSION = "1.0.0"
+CONVERTER_VERSION = "1.1.0"
 OWNERSHIP_FILE = ".pfn-codename-import.json"
 SCRIPT_EXTENSIONS = {".hx", ".hxs", ".hscript", ".lua"}
 RUNTIME_EVENTS = {
@@ -538,6 +541,167 @@ def _safe_output_name(name: str) -> bool:
     return bool(name) and not path.is_absolute() and ".." not in path.parts and "\\" not in name and ":" not in name and path.as_posix() == name
 
 
+def _png_size_from_bytes(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", data[16:24])
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def _png_size(path: Path) -> tuple[int, int] | None:
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(24)
+    except OSError:
+        return None
+    return _png_size_from_bytes(header)
+
+
+def _read_png_rgba(data: bytes) -> tuple[int, int, bytearray] | None:
+    # Minimal non-interlaced 8-bit RGB/RGBA PNG decoder (stdlib zlib only).
+    if len(data) < 8 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = 0
+    color_type = -1
+    bit_depth = 0
+    interlace = 0
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR" and len(chunk) >= 13:
+            width, height = struct.unpack(">II", chunk[:8])
+            bit_depth, color_type, _comp, _filt, interlace = chunk[8:13]
+        elif kind == b"IDAT":
+            idat.extend(chunk)
+        elif kind == b"IEND":
+            break
+        pos += 12 + length
+    if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0 or color_type not in (2, 6):
+        return None
+    channels = 4 if color_type == 6 else 3
+    try:
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
+        return None
+    stride = width * channels
+    if len(raw) < (stride + 1) * height:
+        return None
+    out = bytearray(width * height * 4)
+    prev = bytearray(stride)
+    src = 0
+    for y in range(height):
+        filt = raw[src]
+        src += 1
+        row = bytearray(raw[src:src + stride])
+        src += stride
+        if filt == 1:
+            for x in range(channels, stride):
+                row[x] = (row[x] + row[x - channels]) & 0xFF
+        elif filt == 2:
+            for x in range(stride):
+                row[x] = (row[x] + prev[x]) & 0xFF
+        elif filt == 3:
+            for x in range(stride):
+                left = row[x - channels] if x >= channels else 0
+                row[x] = (row[x] + ((left + prev[x]) >> 1)) & 0xFF
+        elif filt == 4:
+            for x in range(stride):
+                a = row[x - channels] if x >= channels else 0
+                b = prev[x]
+                c = prev[x - channels] if x >= channels else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[x] = (row[x] + pred) & 0xFF
+        elif filt != 0:
+            return None
+        prev = row
+        if channels == 4:
+            out[y * stride:(y + 1) * stride] = row
+        else:
+            for x in range(width):
+                s = x * 3
+                d = (y * width + x) * 4
+                out[d:d + 3] = row[s:s + 3]
+                out[d + 3] = 255
+    return width, height, out
+
+
+def _write_png_rgba(width: int, height: int, pixels: bytes) -> bytes:
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    stride = width * 4
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        raw.extend(pixels[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
+def _crop_icon_frames(atlas_png: bytes, atlas_xml_text: str) -> dict[str, bytes]:
+    decoded = _read_png_rgba(atlas_png)
+    if decoded is None:
+        return {}
+    atlas_w, atlas_h, pixels = decoded
+    frames: dict[str, bytes] = {}
+    for match in re.finditer(r'<SubTexture\s+[^>]*name="(?P<name>[^"]+)"[^>]*>', atlas_xml_text):
+        tag = match.group(0)
+        name = match.group("name")
+        if not name.endswith("0001"):
+            continue
+        prefix = name[:-4]
+        if prefix in frames:
+            continue
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', tag))
+        try:
+            x, y, w, h = (int(attrs[k]) for k in ("x", "y", "width", "height"))
+            frame_w = int(attrs.get("frameWidth", w))
+            frame_h = int(attrs.get("frameHeight", h))
+            frame_x = int(attrs.get("frameX", 0))
+            frame_y = int(attrs.get("frameY", 0))
+        except (KeyError, ValueError):
+            continue
+        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > atlas_w or y + h > atlas_h or frame_w <= 0 or frame_h <= 0:
+            continue
+        canvas = bytearray(frame_w * frame_h * 4)
+        rotated = "rotated=\"true\"" in tag
+        for row in range(h):
+            for col in range(w):
+                if rotated:
+                    # Sparrow packs rotated frames rotated 90 degrees in the
+                    # atlas; map stored pixels back to logical orientation.
+                    lx, ly = row, (w - 1 - col)
+                else:
+                    lx, ly = col, row
+                # frameX/frameY are usually <= 0 (trim offsets): logical pixel
+                # (lx,ly) lands at (lx-frameX, ly-frameY) on the canvas.
+                dst_x = lx - frame_x
+                dst_y = ly - frame_y
+                if 0 <= dst_x < frame_w and 0 <= dst_y < frame_h:
+                    s = ((y + row) * atlas_w + (x + col)) * 4
+                    d = (dst_y * frame_w + dst_x) * 4
+                    canvas[d:d + 4] = pixels[s:s + 4]
+        frames[prefix] = _write_png_rgba(frame_w, frame_h, bytes(canvas))
+    return frames
+
+
+def _afternight_countdown_xml(text: str) -> str:
+    # Afternight's countdown sprite selects frames by the prefixes
+    # "3"/"2"/"1"/"Go"; the pack's countdown-gf atlas uses
+    # "three"/"two"/"one"/"go". Rename the SubTexture prefixes only.
+    replacements = (("three", "3"), ("two", "2"), ("one", "1"), ("go", "Go"))
+    for old, new in replacements:
+        text = text.replace(f'name="{old}', f'name="{new}')
+    return text
+
+
 def _validate_owned_output(output: Path, mod_id: str) -> None:
     if not output.is_dir() or _is_link(output):
         _fail(str(output), "replace requires an ordinary importer-owned directory")
@@ -650,7 +814,7 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
     catalog = []
     warnings = [
         {"code": "scripts-not-executed", "message": "Scripts are inventoried and hashed only. Arbitrary Haxe/HScript/Lua behavior is not imported or executed."},
-        {"code": "visual-assets-not-imported", "message": "Stages, characters, dialogue, shaders, and source UI assets are not installed; stage/character names are provenance only."},
+        {"code": "visual-assets-not-imported", "message": "Stages, full character rigs, dialogue, and shaders are not installed; stage/character names are provenance only. Song healthbar icons and the countdown-gf atlas/sounds are imported as local assets."},
         {"code": "runtime-events-required", "message": "pfnEvents delivers supported-port events and the known beatSwitch/tankShoot callbacks to the local runtime. This converter does not itself implement their visuals or run any scripts."},
         {"code": "local-only", "message": "Paths refer to local files; this import performs no uploads, publishing, network calls, or score submission."},
     ]
@@ -753,6 +917,93 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
         destination = f"Assets/icon{icon_path.suffix.lower()}"
         artifacts[destination] = (icon_path, sources.add(icon_path))
         manifest["icon"] = destination
+    # Character head icons from the UI/icons atlas (the images/UI/healthbars
+    # PNGs are bar frames, not heads). Crop each character's first frame to a
+    # standalone PNG; the loader picks per song by metadata icon, then by
+    # opponent character name.
+    icons_atlas_png = source_path / "images" / "UI" / "icons.png"
+    icons_atlas_xml = source_path / "images" / "UI" / "icons.xml"
+    icon_sizes: dict[str, tuple[int, int]] = {}
+    if icons_atlas_png.is_file() and icons_atlas_xml.is_file():
+        atlas_entry = sources.add(icons_atlas_png)
+        sources.add(icons_atlas_xml)
+        try:
+            atlas_xml_text = icons_atlas_xml.read_text(encoding="utf-8", errors="strict")
+            cropped_icons = _crop_icon_frames(icons_atlas_png.read_bytes(), atlas_xml_text)
+        except (OSError, UnicodeDecodeError):
+            cropped_icons = {}
+        icons_map: dict[str, str] = {}
+        for stem in sorted(cropped_icons, key=str.casefold):
+            destination = f"Assets/Icons/{stem}.png"
+            artifacts[destination] = cropped_icons[stem]
+            icons_map[stem] = destination
+            icon_sizes[destination] = _png_size_from_bytes(cropped_icons[stem]) or (150, 150)
+        _ = atlas_entry
+        if icons_map:
+            manifest["icons"] = icons_map
+            lower_icons = {name.casefold(): dest for name, dest in icons_map.items()}
+            for song in catalog:
+                candidates: list[str] = []
+                if isinstance(song.get("icon"), str):
+                    candidates.append(song["icon"])
+                for difficulty in song.get("difficulties", []):
+                    for side_entry in difficulty.get("sourceChars", []):
+                        if side_entry.get("side") == "L":
+                            characters = side_entry.get("characters", [])
+                            if characters:
+                                candidates.append(str(characters[0]))
+                    break
+                resolved = next((lower_icons[c.casefold()] for c in candidates if c.casefold() in lower_icons), None)
+                if resolved is not None:
+                    song["iconPath"] = resolved
+                    if resolved in icon_sizes:
+                        song["iconWidth"], song["iconHeight"] = icon_sizes[resolved]
+                    for difficulty in song.get("difficulties", []):
+                        difficulty["iconPath"] = resolved
+                        if resolved in icon_sizes:
+                            difficulty["iconWidth"], difficulty["iconHeight"] = icon_sizes[resolved]
+    # Countdown-gf presentation (atlas + sounds). The pack's HScript is not
+    # executed; only its already-authored atlas frames and sounds are copied,
+    # with SubTexture prefixes remapped for Afternight's countdown sprite.
+    countdown_png = source_path / "images" / "characters" / "countdown" / "gf.png"
+    countdown_xml = source_path / "images" / "characters" / "countdown" / "gf.xml"
+    countdown_sounds = source_path / "sounds" / "countdon"
+    sound_files = {label: countdown_sounds / filename for label, filename in
+                   (("three", "3.ogg"), ("two", "2.ogg"), ("one", "1.ogg"), ("go", "go.ogg"))}
+    if countdown_png.is_file() and countdown_xml.is_file() and all(p.is_file() for p in sound_files.values()):
+        artifacts["Assets/Countdown/gf.png"] = (countdown_png, sources.add(countdown_png))
+        artifacts["Assets/Countdown/gf.xml"] = (countdown_xml, sources.add(countdown_xml))
+        xml_text = countdown_xml.read_text(encoding="utf-8", errors="strict")
+        artifacts["Assets/Countdown/gf-afternight.xml"] = _afternight_countdown_xml(xml_text).encode("utf-8")
+        cropped_steps = _crop_icon_frames(countdown_png.read_bytes(), xml_text)
+        # The go animation starts still holding the "1" sign (go0001); use a
+        # later frame where the GO! sign is actually up for the static step.
+        go_match = re.search(r'<SubTexture\s+[^>]*name="go0005"[^>]*/>', xml_text)
+        if go_match:
+            go_tag = go_match.group(0).replace('name="go0005"', 'name="go0001"')
+            go_cropped = _crop_icon_frames(countdown_png.read_bytes(), go_tag)
+            if "go" in go_cropped:
+                cropped_steps["go"] = go_cropped["go"]
+        countdown_manifest: dict[str, Any] = {
+            "atlas": "Assets/Countdown/gf.png",
+            "xml": "Assets/Countdown/gf.xml",
+            "afternightXml": "Assets/Countdown/gf-afternight.xml",
+            "sounds": {},
+            "note": "countdownStuff.hx was not executed; its gf atlas/sounds are presented through Afternight's countdown steps.",
+        }
+        for label, sound_path in sound_files.items():
+            destination = f"Assets/Countdown/sounds/{sound_path.name}"
+            artifacts[destination] = (sound_path, sources.add(sound_path))
+            countdown_manifest["sounds"][label] = destination
+        steps_map: dict[str, str] = {}
+        for label in ("three", "two", "one", "go"):
+            if label in cropped_steps:
+                destination = f"Assets/Countdown/steps/{label}.png"
+                artifacts[destination] = cropped_steps[label]
+                steps_map[label] = destination
+        if steps_map:
+            countdown_manifest["steps"] = steps_map
+        manifest["countdown"] = countdown_manifest
     provenance_files = [sources.files[name] for name in sorted(sources.files)]
     manifest["provenance"]["files"] = provenance_files
     manifest["provenance"]["sha256"] = hashlib.sha256(_json_bytes(provenance_files)).hexdigest()

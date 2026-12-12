@@ -60,31 +60,39 @@ loader.uninstall()                        -- stop + remove category/registry/hoo
    RemoteEvent/UnreliableRemoteEvent/RemoteFunction `FireServer`/`InvokeServer`
    calls (counted in `status().guard`). It stays on until teardown finishes,
    then the original hook is restored.
-2. Temporarily sets `FakeOpponentInput=true`, `DisableOpponentStrums=true`,
-   `MedalAutoclip=false`, `AutomaticBotplay=false`, and `SVChanges=true` on the
-   live DataManager table so `loadSong`'s clone captures them; restores them
-   immediately after `loadSong` returns. Player autoplay stays off.
+2. Temporarily sets `FakeOpponentInput=true`, `DisableOpponentStrums=false`
+   (opponent receptors/notes stay visible like native solo),
+   `MedalAutoclip=false`, `AutomaticBotplay=false`, and `SVChanges=true` on
+   the live DataManager table so `loadSong`'s clone captures them; when the
+   song has an imported head icon it also substitutes `OpponentIcon`/
+   `OpponentIconPack` for the load clone only. All are restored immediately
+   after `loadSong` returns. Player autoplay stays off.
 3. Captures the nearest matching solo Speaker stage/spot (BF→R, Dad→L),
    pre-flips the loading state with empty sides (avoids the overhead
-   `InvokeServer`), builds a temporary chart ModuleScript
-   (`return string.format("%q", chartJson)`, rejected at ≥190,000 chars) plus
-   Song/Mod folders under ReplicatedStorage, narrowly patches client
-   `require` for that ModuleScript only, and loads with modcharts/gimmicks
+   `InvokeServer`), builds a temporary chart ModuleScript (chunked string
+   literals, rejected at ≥190,000 source chars) plus Song/Mod folders under
+   ReplicatedStorage, narrowly patches client `require` for that
+   ModuleScript only, installs a temporary local `PFNCountdown` asset under
+   `PlayerGui.__AssetContainer` (countdown-GF step images + 3/2/1/Go sounds
+   when the manifest carries them), and loads with modcharts/gimmicks
    disabled **with that stage** so Afternight's Singleplayer/camera/bot path
    is used. `loadSong` sets `stageRemote` from the stage's `Hits` remote,
    but the active namecall guard blocks/counts sends such as SongLoaded/
-   SongStarted. The chart uses Afternight's normal countdown; the pack's
-   custom six-step countdown is not ported.
+   SongStarted.
 4. Audio is local `Content` only: Inst/Voices, or split stems as
    `SoundNames={"Instrumental","VoicesBF","VoicesOpp"}`, `MainSound="Instrumental"`.
-   The native category uses the pack title and local pack icon when it loads.
+   The native category uses the pack title and local pack icon; song rows
+   and the solo bot HUD icon use the song's imported head icon when present.
 5. A polling scheduler (50 ms) dispatches `pfnEvents` and the health hook
    (below); a watcher ends the song at the audio clock via `endSong(true)`.
-   The remote guards stay active on the results screen; call `stop()` after
-   reviewing or dismissing results to restore them.
+   After a short results grace it auto-cleans and reopens the solo selector
+   (when still on the spot) so another song can be picked without restarting;
+   `play()` also auto-cleans a previous finished run. Manual `stop()` does
+   the same teardown/reopen.
 6. Teardown restores settings, `stageRemote`, `env.require`, registry audio,
-   then destroys the temporary package, waits out `clearUp` and the ~1 s
-   delayed audio unload, and only then removes the namecall guard.
+   and the temporary countdown assets, then destroys the temporary package,
+   waits out `clearUp` and the ~1 s delayed audio unload, and only then
+   removes the namecall guard before reopening the selector.
 
 Locators are by name/shape only: `getsenv` names, upvalue tables classified by
 keys (`NetworkFunctions`+`songIds`, `loadedSong`+`inSong`,
@@ -119,23 +127,26 @@ registry/category slots, and missing executor APIs.
 
 ## Limitations (not imported, not proven)
 
-- No stages, characters, song-character icons, dialogue, shaders, cutscenes,
-  pause menus, or pack scripts (Haxe/HScript/Lua are never executed). The pack
-  icon is used for the category and song rows. Songs play on Afternight's
-  default presentation; firebrand's tank callbacks remain counted no-ops until
-  stage support exists.
+- No stages, full character rigs, dialogue, shaders, cutscenes, pause menus,
+  or pack scripts (Haxe/HScript/Lua are never executed). Song head icons and
+  the countdown-GF presentation are imported (countdown steps are static
+  first-frame crops with the pack's 3/2/1/Go sounds, not the animated
+  sprite), but in-world bot/player bodies remain Afternight's default rigs.
+  Firebrand's tank callbacks remain counted no-ops until stage support exists.
 - Selector preview audio is local: install attaches each imported song's
   Inst/Voices (or split stems) as `Content` on the registry entry that
   Afternight's native preview reads by display title, so selecting a
   difficulty previews through the selector's separate local preview player.
   Play still goes through the loader's local interception; previewing does
   not send server `Play`/`LoadSong` calls.
-- Live-proven on this client: paco selector preview, and funk101/Senpai
-  gameplay from a real solo Dad spot (chart parse, countdown-skip start,
-  Inst + split-voice playback advancing in sync, opponent-hit health drain,
-  guard-blocked stage/character attempts, clean stop/teardown). The other
-  songs still need individual live checks (notably split-voice playback in
-  backrooms/oh brother and firebrand's counted tank callbacks).
+- Live-proven on this client: paco selector preview + full natural-finish
+  run with selector auto-reopen/replay, paco countdown step images changing
+  on the overlay, funk101/Senpai gameplay from a real solo Dad spot (chart
+  parse, Inst + split-voice playback advancing in sync, opponent notes
+  visible, opponent-hit health drain, guard-blocked stage/character
+  attempts, clean stop/teardown), and firebrand natural finish on the
+  previous build. The other songs still need individual live checks
+  (notably split-voice playback in backrooms/oh brother).
 - "Local-only" means the loader issues no catalog/score/persistence/gameplay
   calls itself and blocks/counts remote attempts while a run is active; it is
   not a network-silence guarantee. Blocked `InvokeServer` calls return `nil`,
