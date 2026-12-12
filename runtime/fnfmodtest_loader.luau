@@ -1115,6 +1115,225 @@ local function triggerImportedEvent(ctx: any, mappedName: string, params: any): 
 	return ok
 end
 
+local function getEventOverlay(ctx: any): any
+	if ctx.overlayGui ~= nil and ctx.overlayGui.Parent ~= nil then
+		return ctx.overlayGui
+	end
+	local localPlayer = game:GetService("Players").LocalPlayer
+	if localPlayer == nil then
+		return nil
+	end
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PFNEvents"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = 90
+	gui.Parent = localPlayer.PlayerGui
+	ctx.overlayGui = gui
+	return gui
+end
+
+local function showCreditOverlay(ctx: any, flipped: boolean): boolean
+	local ok, res = pcall(function()
+		local gui = getEventOverlay(ctx)
+		if gui == nil then
+			return false
+		end
+		local tweenService = game:GetService("TweenService")
+		local x = flipped and 810 or 20
+		local frame = Instance.new("Frame")
+		frame.Name = "SongCredit"
+		frame.BackgroundColor3 = Color3.fromRGB(242, 231, 196)
+		frame.BorderSizePixel = 0
+		frame.Position = UDim2.fromOffset(x, 750)
+		frame.Size = UDim2.fromOffset(500, 260)
+		frame.ZIndex = 60
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Position = UDim2.fromOffset(20, 16)
+		label.Size = UDim2.fromOffset(460, 228)
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 24
+		label.TextColor3 = Color3.fromRGB(20, 20, 20)
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.TextYAlignment = Enum.TextYAlignment.Top
+		label.TextWrapped = true
+		local lines: { string } = { tostring(ctx.rep.songName or "") }
+		if type(ctx.songArtist) == "string" and ctx.songArtist ~= "" and ctx.songArtist ~= "Unknown artist" then
+			table.insert(lines, "by " .. ctx.songArtist)
+		end
+		label.Text = table.concat(lines, "\n")
+		label.ZIndex = 61
+		label.Parent = frame
+		frame.Parent = gui
+		tweenService
+			:Create(frame, TweenInfo.new(1, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+				Position = UDim2.fromOffset(x, 415),
+			})
+			:Play()
+		task.delay(7, function()
+			if frame.Parent == nil then
+				return
+			end
+			tweenService
+				:Create(frame, TweenInfo.new(1, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+					Position = UDim2.fromOffset(x, 750),
+				})
+				:Play()
+			task.delay(1.1, function()
+				frame:Destroy()
+			end)
+		end)
+		return true
+	end)
+	return ok and res == true
+end
+
+local function showCenterText(ctx: any, text: string, color: Color3): boolean
+	local ok, res = pcall(function()
+		local gui = getEventOverlay(ctx)
+		if gui == nil then
+			return false
+		end
+		if ctx.centerText ~= nil then
+			ctx.centerText:Destroy()
+			ctx.centerText = nil
+		end
+		local label = Instance.new("TextLabel")
+		label.Name = "CenterText"
+		label.BackgroundTransparency = 1
+		label.AnchorPoint = Vector2.new(0.5, 0.5)
+		label.Position = UDim2.fromScale(0.5, 0.62)
+		label.Size = UDim2.fromOffset(1100, 60)
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 30
+		label.TextColor3 = color
+		label.TextStrokeTransparency = 0.4
+		label.Text = text
+		label.TextTransparency = 1
+		label.ZIndex = 60
+		label.Parent = gui
+		ctx.centerText = label
+		local tweenService = game:GetService("TweenService")
+		tweenService:Create(label, TweenInfo.new(0.4), { TextTransparency = 0 }):Play()
+		task.delay(2.9, function()
+			if label.Parent == nil then
+				return
+			end
+			tweenService:Create(label, TweenInfo.new(2), { TextTransparency = 1 }):Play()
+			task.delay(2.1, function()
+				label:Destroy()
+				if ctx.centerText == label then
+					ctx.centerText = nil
+				end
+			end)
+		end)
+		return true
+	end)
+	return ok and res == true
+end
+
+local function flashOverlay(ctx: any, color: Color3, durationSec: number): boolean
+	local ok, res = pcall(function()
+		local gui = getEventOverlay(ctx)
+		if gui == nil then
+			return false
+		end
+		local frame = Instance.new("Frame")
+		frame.Name = "Flash"
+		frame.BackgroundColor3 = color
+		frame.BackgroundTransparency = 0
+		frame.BorderSizePixel = 0
+		frame.Size = UDim2.fromScale(1, 1)
+		frame.ZIndex = 100
+		frame.Parent = gui
+		local tweenService = game:GetService("TweenService")
+		tweenService:Create(frame, TweenInfo.new(math.max(durationSec, 0.05)), { BackgroundTransparency = 1 }):Play()
+		game:GetService("Debris"):AddItem(frame, durationSec + 0.5)
+		return true
+	end)
+	return ok and res == true
+end
+
+local function chatReposition(ctx: any)
+	if type(ctx.chatLines) ~= "table" then
+		return
+	end
+	local n = #ctx.chatLines
+	for i, line in ipairs(ctx.chatLines) do
+		if line.Parent ~= nil then
+			line.Position = UDim2.fromOffset(0, -((n - i + 1) * 38))
+		end
+	end
+end
+
+local function chatAdd(ctx: any, speaker: string, message: string): boolean
+	local ok, res = pcall(function()
+		local gui = getEventOverlay(ctx)
+		if gui == nil then
+			return false
+		end
+		if ctx.chatContainer == nil or ctx.chatContainer.Parent == nil then
+			local container = Instance.new("Frame")
+			container.Name = "Chat"
+			container.BackgroundTransparency = 1
+			container.AnchorPoint = Vector2.new(0, 1)
+			container.Position = UDim2.fromOffset(10, -10)
+			container.Size = UDim2.fromOffset(560, 240)
+			container.ZIndex = 60
+			container.Parent = gui
+			ctx.chatContainer = container
+			ctx.chatLines = {}
+		end
+		local line = Instance.new("Frame")
+		line.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+		line.BackgroundTransparency = 0.4
+		line.BorderSizePixel = 0
+		line.AnchorPoint = Vector2.new(0, 1)
+		line.Position = UDim2.fromOffset(0, -38)
+		line.Size = UDim2.fromOffset(540, 34)
+		line.ZIndex = 60
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.fromScale(1, 1)
+		label.Font = Enum.Font.Gotham
+		label.TextSize = 20
+		label.TextColor3 = Color3.fromRGB(255, 255, 255)
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Text = "<" .. speaker .. "> " .. message
+		label.Parent = line
+		line.Parent = ctx.chatContainer
+		table.insert(ctx.chatLines, line)
+		chatReposition(ctx)
+		task.delay(6, function()
+			if type(ctx.chatLines) == "table" then
+				for i, existing in ipairs(ctx.chatLines) do
+					if existing == line then
+						table.remove(ctx.chatLines, i)
+						break
+					end
+				end
+			end
+			if line.Parent ~= nil then
+				line:Destroy()
+			end
+			chatReposition(ctx)
+		end)
+		return true
+	end)
+	return ok and res == true
+end
+
+local function chatClear(ctx: any)
+	if type(ctx.chatLines) == "table" then
+		for _, line in ipairs(ctx.chatLines) do
+			if line.Parent ~= nil then
+				line:Destroy()
+			end
+		end
+	end
+	ctx.chatLines = {}
+end
+
 local function dispatchTimelineItem(ctx: any, item: any)
 	local counts = ctx.counts
 	if item.kind == "oppHit" then
@@ -1193,7 +1412,16 @@ local function dispatchTimelineItem(ctx: any, item: any)
 		return
 	end
 	if name == "Play Animation" then
-		if triggerImportedEvent(ctx, "Codename Play Animation", params) then
+		local p1 = type(params) == "table" and params[1] or nil
+		local p2 = type(params) == "table" and params[2] or nil
+		if type(p1) == "string" and tonumber(p1) == nil and type(p2) == "string" then
+			-- Psych format [anim, character]: Afternight's native handler.
+			if triggerImportedEvent(ctx, "Play Animation", params) then
+				counts.eventsFired += 1
+			else
+				counts.eventsFailed += 1
+			end
+		elseif triggerImportedEvent(ctx, "Codename Play Animation", params) then
 			counts.eventsFired += 1
 		else
 			counts.eventsFailed += 1
@@ -1230,6 +1458,169 @@ local function dispatchTimelineItem(ctx: any, item: any)
 		else
 			counts.unsupportedEvents += 1
 			counts.unsupportedNames[tostring(callName)] = true
+		end
+		return
+	end
+	-- Psych Engine events routed to Afternight's native handlers (same
+	-- parameter conventions), plus local ports of Frenemy custom events.
+	if name == "Add Camera Zoom" or name == "Set Cam Zoom" or name == "Set Camera Zoom" then
+		local mapped = name == "Add Camera Zoom" and "Add Camera Zoom" or "Set Camera Zoom"
+		if triggerImportedEvent(ctx, mapped, params) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Change Scroll Speed" or name == "Screen Shake" or name == "Hey!" then
+		if triggerImportedEvent(ctx, name, params) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Philly Glow" then
+		local p1 = type(params) == "table" and params[1] or "1"
+		if triggerImportedEvent(ctx, "Blammed Lights", { p1 }) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Frenemy Song Credit" then
+		local flipped = tostring(type(params) == "table" and params[1] or ""):lower() == "true"
+		if showCreditOverlay(ctx, flipped) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "minecraftChat" then
+		local speaker = tostring(type(params) == "table" and params[1] or "")
+		local message = tostring(type(params) == "table" and params[2] or "")
+		if speaker == "" then
+			speaker = "Player"
+		end
+		if message == "" then
+			message = "..."
+		end
+		if chatAdd(ctx, speaker, message) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "clearChat" then
+		chatClear(ctx)
+		counts.eventsFired += 1
+		return
+	end
+	if name == "Image Flash" then
+		-- Pack image itself is not staged by the converter; white flash port.
+		local dur = math.clamp((tonumber(type(params) == "table" and params[2] or nil) or 900) / 1000, 0.1, 3)
+		if flashOverlay(ctx, Color3.fromRGB(255, 255, 255), dur) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Bluescreen" then
+		local dur = math.clamp(tonumber(type(params) == "table" and params[1] or nil) or 2, 0.5, 5)
+		if flashOverlay(ctx, Color3.fromRGB(0, 0, 255), dur) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "creditsMC" then
+		local v1 = tostring(type(params) == "table" and params[1] or "")
+		local v2 = tostring(type(params) == "table" and params[2] or "")
+		if v1 == "" then
+			v1 = tostring(ctx.rep.songName or "")
+		end
+		if v2 == "" then
+			v2 = "Unknown"
+		end
+		if showCenterText(ctx, "Now playing: " .. v1 .. " - " .. v2, Color3.fromRGB(255, 255, 0)) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Duet Cam" then
+		ctx.duetCam = not ctx.duetCam
+		local camFn = rawget(ctx.refs.globals, "doCamEvent")
+		if type(camFn) == "function" then
+			local okCam = pcall(camFn, { Target = ctx.duetCam and 2 or 1, Position = Vector2.zero })
+			if okCam then
+				counts.eventsFired += 1
+			else
+				counts.eventsFailed += 1
+			end
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Change Character" then
+		local targetName = tostring(type(params) == "table" and params[1] or ""):lower()
+		local newChar = tostring(type(params) == "table" and params[2] or "")
+		if targetName == "gf" or targetName == "girlfriend" then
+			-- No local GF rig to swap; counted as handled.
+			counts.eventsFired += 1
+			return
+		end
+		local side = (targetName == "dad" or targetName == "opponent") and "L" or "R"
+		local iconKey = newChar
+		if type(ctx.characterIcons) == "table" and ctx.characterIcons[newChar:lower()] ~= nil then
+			iconKey = tostring(ctx.characterIcons[newChar:lower()])
+		end
+		local iconRel: any = nil
+		if type(ctx.manifestIcons) == "table" then
+			iconRel = ctx.manifestIcons[iconKey] or ctx.manifestIcons[iconKey:lower()]
+			if iconRel == nil then
+				for key, value in pairs(ctx.manifestIcons) do
+					if tostring(key):lower() == iconKey:lower() then
+						iconRel = value
+						break
+					end
+				end
+			end
+		end
+		local content = iconRel ~= nil and loadLocalContent(ctx.basePath, iconRel) or nil
+		local loadIconFn = rawget(ctx.refs.globals, "loadIcon")
+		if content ~= nil and type(loadIconFn) == "function" then
+			local meta: any = {
+				Asset = content,
+				Size = Vector2.new(150, 150),
+				IconCount = 1,
+				Facing = side,
+				FlipAutomatically = true,
+			}
+			local okIcon, iconRes = atGameIdentity(function()
+				return loadIconFn(
+					side == "L" and "Player1" or "Player2",
+					meta,
+					nil,
+					side == "L" and "Left" or "Right",
+					3
+				)
+			end)
+			if okIcon and iconRes ~= nil then
+				counts.eventsFired += 1
+			else
+				counts.eventsFailed += 1
+			end
+		else
+			counts.unsupportedEvents += 1
+			counts.unsupportedNames["Change Character"] = true
 		end
 		return
 	end
@@ -1377,7 +1768,7 @@ local function doTeardown(ctx: any): any
 	end)
 	step("require", function()
 		if ctx.reqPatched then
-			local env = ctx.refs.env
+			local env = ctx.requireEnv or ctx.refs.env
 			if rawget(env, "require") == ctx.requireWrapper then
 				rawset(env, "require", ctx.prevRequire)
 			end
@@ -1395,6 +1786,12 @@ local function doTeardown(ctx: any): any
 			if type(entry) == "table" then
 				rawset(entry, "Audio", ctx.prevAudio)
 			end
+		end
+	end)
+	step("custom-overlay", function()
+		if ctx.overlayGui ~= nil then
+			ctx.overlayGui:Destroy()
+			ctx.overlayGui = nil
 		end
 	end)
 	step("countdown-assets", function()
@@ -2181,6 +2578,11 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		modName = modName,
 		basePath = basePath,
 		modRecord = modRecord,
+		songArtist = rawget(song, "artist"),
+		manifestIcons = rawget(manifest, "icons"),
+		characterIcons = rawget(manifest, "characterIcons"),
+		sections = decodedSong.notes,
+		duetCam = false,
 		phase = "preparing",
 		alive = true,
 		loadAttempted = false,
@@ -2350,7 +2752,14 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 
 	-- Narrow require patch: only this chart ModuleScript is substituted.
 	do
+		-- Patch the exact environment loadSong uses (fresh via getfenv);
+		-- a cached getsenv table can go stale across respawns.
 		local env = refs.env
+		local okFenv, fenv = pcall(getfenv, refs.loadSong)
+		if okFenv and type(fenv) == "table" then
+			env = fenv
+		end
+		ctx.requireEnv = env
 		local prev = rawget(env, "require")
 		-- Preserve nil exactly: env.require may inherit the normal global via
 		-- its metatable, and writing globalRequire back would leak our patch.
@@ -2362,12 +2771,16 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 			local entry: any = {
 				matched = mod == chartMod,
 				modType = type(mod),
-				identity = type(getthreadidentityFn) == "function" and getthreadidentityFn() or nil,
 			}
+			pcall(function()
+				entry.identity = getthreadidentityFn()
+			end)
 			pcall(function()
 				entry.modPath = mod:GetFullName()
 			end)
-			table.insert(rep.requireCalls, entry)
+			pcall(function()
+				table.insert(rep.requireCalls, entry)
+			end)
 			if mod == chartMod then
 				return chartJson
 			end

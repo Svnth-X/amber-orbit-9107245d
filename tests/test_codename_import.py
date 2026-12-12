@@ -525,6 +525,7 @@ class PsychPackTests(unittest.TestCase):
         self.assertEqual(song["id"], "testsong")
         self.assertEqual(song["icon"], "icon-opp")
         self.assertEqual(song["iconPath"], "Assets/Icons/opp.png")
+        self.assertEqual(manifest["characterIcons"]["opp"], "icon-opp")
         difficulty = song["difficulties"][0]
         self.assertEqual(difficulty["id"], "normal")
         audio = {item["name"]: item["role"] for item in difficulty["audio"]}

@@ -1210,7 +1210,13 @@ def _convert_psych_pack(source_path: Path, output_path: Path, mod_id: str, *, re
                                 "artist": pack_author, "songs": catalog, "scripts": scripts,
                                 "report": "import-report.json", "warnings": warnings,
                                 "offsetPolicy": {"chartTimes": "milliseconds", "audioStartMs": 0, "afnOffset": "absent"},
-                                "eventPolicy": {"native": [], "supportedPorts": ["Play Animation"],
+                                "eventPolicy": {"native": ["BPM Change (via sections)"],
+                                                "supportedPorts": ["Add Camera Zoom", "Set Camera Zoom",
+                                                                   "Change Scroll Speed", "Screen Shake",
+                                                                   "Play Animation", "Blammed Lights (Philly Glow)",
+                                                                   "Frenemy Song Credit", "minecraftChat", "clearChat",
+                                                                   "Image Flash", "Bluescreen", "creditsMC",
+                                                                   "Duet Cam", "Change Character (icon swap)"],
                                                 "supportedScriptCalls": {}, "portedByConverter": [],
                                                 "unknown": "preserved and reported unsupported"},
                                 "provenance": {"sourceFormat": "PsychEngine", "sourcePack": source_path.name,
@@ -1219,6 +1225,19 @@ def _convert_psych_pack(source_path: Path, output_path: Path, mod_id: str, *, re
         manifest["description"] = pack_description
     if icons_map:
         manifest["icons"] = icons_map
+    # Character name -> healthicon key, for runtime Change Character icon swaps.
+    character_icons: dict[str, str] = {}
+    chars_dir = source_path / "characters"
+    if chars_dir.is_dir():
+        for char_file in sorted(chars_dir.glob("*.json"), key=lambda p: p.name.casefold()):
+            try:
+                char_data = sources.json(char_file)
+            except Exception:
+                continue
+            if isinstance(char_data, dict) and isinstance(char_data.get("healthicon"), str) and char_data["healthicon"]:
+                character_icons[char_file.stem.casefold()] = char_data["healthicon"]
+    if character_icons:
+        manifest["characterIcons"] = character_icons
     pack_icon = source_path / "pack.png"
     if pack_icon.is_file():
         artifacts["Assets/icon.png"] = (pack_icon, sources.add(pack_icon))
