@@ -68,6 +68,7 @@ local M: any = {
 	_basePath = DEFAULT_BASE_PATH,
 	_modName = DEFAULT_MOD_NAME,
 	_installed = nil,
+	_installedMods = {},
 	_refs = nil,
 	_dataManager = nil,
 	_dataTable = nil,
@@ -760,7 +761,10 @@ local function installFirePatch(refs: any): boolean
 	if type(orig) ~= "function" then
 		return false
 	end
-	local modName = M._modName
+	local function isInstalledMod(name: any): boolean
+		local mods = M._installedMods
+		return type(mods) == "table" and type(name) == "string" and mods[name] ~= nil
+	end
 	local wrapped = function(tag: any, ...)
 		if activeCtx ~= nil then
 			firePatch.blockedDuringRun += 1
@@ -771,17 +775,17 @@ local function installFirePatch(refs: any): boolean
 		end
 		if tag == "PickSong" then
 			local a1 = select(1, ...)
-			if a1 == modName then
+			if isInstalledMod(a1) then
 				firePatch.swallowedPick += 1
 				return nil
 			end
 		end
 		if tag == "Play" then
 			local a1, a2, a3, a4 = select(1, ...), select(2, ...), select(3, ...), select(4, ...)
-			if a1 == modName then
+			if isInstalledMod(a1) then
 				firePatch.localPlay += 1
 				task.spawn(function()
-					startLocalPlay(a2, a3, a4)
+					startLocalPlay(a1, a2, a3, a4)
 				end)
 				return nil
 			end
@@ -951,7 +955,8 @@ local function preflightImpl(basePath: string, modName: string, allowSongSelect:
 		if type(categories) == "table" then
 			for _, cat in ipairs(categories) do
 				if type(cat) == "table" and rawget(cat, "name") == modName then
-					local installed = M._installed
+					local mods = M._installedMods
+					local installed = type(mods) == "table" and mods[modName] or nil
 					if installed == nil or installed.category ~= cat then
 						catOk = false
 					end
@@ -1380,7 +1385,10 @@ local function doTeardown(ctx: any): any
 		end
 	end)
 	step("registry-audio", function()
-		local installed = M._installed
+		local installed = ctx.modRecord
+		if type(installed) ~= "table" and type(M._installedMods) == "table" then
+			installed = M._installedMods[ctx.modName]
+		end
 		if type(installed) == "table" and type(installed.entry) == "table" then
 			local songs = rawget(installed.entry, "Songs")
 			local entry = type(songs) == "table" and rawget(songs, ctx.registryKey) or nil
@@ -2016,7 +2024,7 @@ end
 -- Play
 -- ---------------------------------------------------------------------------
 
-startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
+startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateArg: any)
 	local rep: any = { stage = "init", ok = false, gates = {} }
 	if activeCtx ~= nil then
 		if activeCtx.phase == "ended" then
@@ -2035,8 +2043,18 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 			return rep
 		end
 	end
-	local basePath = M._basePath
-	local modName = M._modName
+	local modName = tostring(modNameArg or M._modName)
+	local modRecord = type(M._installedMods) == "table" and M._installedMods[modName] or nil
+	if modRecord == nil then
+		rep.stage = "mod-not-installed"
+		rep.err = "mod is not installed: " .. modName
+		rep.modName = modName
+		M.lastReport = rep
+		return rep
+	end
+	local basePath = modRecord.basePath
+	rep.modName = modName
+	rep.basePath = basePath
 
 	local okPf, pf = preflightImpl(basePath, modName, true)
 	for k, v in pairs(pf.gates) do
@@ -2048,26 +2066,6 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 		rep.errors = pf.errors
 		M.lastReport = rep
 		return rep
-	end
-
-	if M._installed == nil then
-		local instRep = M.install()
-		rep.install = instRep
-		if not instRep.ok then
-			rep.stage = "install-failed"
-			rep.err = "auto-install before play failed; see install report"
-			M.lastReport = rep
-			return rep
-		end
-		-- Preflight ran before auto-install created the registry/category;
-		-- re-check idle gates cheaply by re-running preflight.
-		local okPf2, pf2 = preflightImpl(basePath, modName, true)
-		if not okPf2 then
-			rep.stage = pf2.stage
-			rep.errors = pf2.errors
-			M.lastReport = rep
-			return rep
-		end
 	end
 
 	local refs = M._refs
@@ -2180,6 +2178,9 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 	local ctx: any = {
 		refs = refs,
 		rep = rep,
+		modName = modName,
+		basePath = basePath,
+		modRecord = modRecord,
 		phase = "preparing",
 		alive = true,
 		loadAttempted = false,
@@ -2384,7 +2385,7 @@ startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
 
 	-- Registry audio for this load only (cleared in teardown).
 	do
-		local installed = M._installed
+		local installed = modRecord
 		local songs = rawget(installed.entry, "Songs")
 		local entry = rawget(songs, ctx.registryKey)
 		if type(entry) ~= "table" then
@@ -2566,9 +2567,15 @@ function M.install(opts: any)
 	local basePath = tostring(opts.basePath or DEFAULT_BASE_PATH)
 	local modName = tostring(opts.modName or DEFAULT_MOD_NAME)
 	local rep: any = { stage = "install", ok = false }
-	if M._installed ~= nil then
+	if type(M._installedMods) == "table" and M._installedMods[modName] ~= nil then
+		M._installed = M._installedMods[modName]
+		M._basePath = basePath
+		M._modName = modName
 		rep.stage = "already-installed"
 		rep.ok = true
+		rep.modName = modName
+		rep.basePath = basePath
+		rep.songCount = #(M._installedMods[modName].songTables or {})
 		M.lastReport = rep
 		return rep
 	end
@@ -2757,6 +2764,9 @@ function M.install(opts: any)
 		return rep
 	end
 
+	if type(M._installedMods) ~= "table" then
+		M._installedMods = {}
+	end
 	M._installed = {
 		refs = refs,
 		entry = entry,
@@ -2767,6 +2777,7 @@ function M.install(opts: any)
 		basePath = basePath,
 		modName = modName,
 	}
+	M._installedMods[modName] = M._installed
 	rep.stage = "installed"
 	rep.ok = true
 	rep.modName = modName
@@ -2777,16 +2788,42 @@ function M.install(opts: any)
 	return rep
 end
 
-function M.uninstall()
+function M.uninstall(opts: any)
 	local rep: any = { stage = "uninstall", ok = false, steps = {} }
-	local installed = M._installed
-	if installed == nil then
+	if type(M._installedMods) ~= "table" then
+		M._installedMods = {}
+	end
+	if M._installed ~= nil and M._installedMods[M._installed.modName] == nil then
+		M._installedMods[M._installed.modName] = M._installed
+	end
+	local optsTable: any = type(opts) == "table" and opts or {}
+	local wantName = (type(opts) == "string" and opts) or optsTable.modName or optsTable.mod or nil
+	local wantAll = wantName == nil
+	local targets: { any } = {}
+	if wantAll then
+		for _, rec in pairs(M._installedMods) do
+			table.insert(targets, rec)
+		end
+		table.sort(targets, function(a: any, b: any): boolean
+			return a.modName < b.modName
+		end)
+	else
+		local rec = M._installedMods[tostring(wantName)]
+		if rec ~= nil then
+			table.insert(targets, rec)
+		end
+	end
+	if #targets == 0 then
 		rep.stage = "not-installed"
 		rep.ok = true
 		M.lastReport = rep
 		return rep
 	end
-	if activeCtx ~= nil then
+	if not wantAll then
+		rep.modName = targets[1].modName
+	end
+	local installed = targets[1]
+	if activeCtx ~= nil and (wantAll or activeCtx.modName == installed.modName) then
 		suppressSelectorReopen = true
 		local stopRep = M.stop()
 		suppressSelectorReopen = false
@@ -2810,54 +2847,64 @@ function M.uninstall()
 		end
 	end
 
-	step("category", function()
-		local selector = refs.selector
-		local cat = installed.category
-		local curSong = rawget(selector, "curSong")
-		if type(curSong) == "table" and rawget(curSong, "category") == cat then
-			local deselect = selector.deselectSong
-			if type(deselect) == "function" then
-				selector:deselectSong()
-			end
-		end
-		local wasCurrent = rawget(selector, "curCat") == cat
-		removeValue(rawget(selector, "categories"), cat)
-		removeValue(rawget(selector, "mods"), cat)
-		removeValue(rawget(selector, "folders"), cat)
-		for _, songTable in ipairs(installed.songTables) do
-			removeValue(rawget(selector, "songs"), songTable)
-		end
-		if wasCurrent then
-			local previous = installed.previousCategory
-			local categories = rawget(selector, "categories")
-			local previousStillPresent = type(categories) == "table"
-				and type(previous) == "table"
-				and table.find(categories, previous) ~= nil
-			if previousStillPresent then
-				local selectCategory = selector.selectCategory
-				if type(selectCategory) == "function" then
-					selectCategory(selector, previous)
-				end
-			else
-				rawset(selector, "curCat", nil)
-				local songScroll = rawget(selector, "songScroll")
-				if type(songScroll) == "table" and type(songScroll.setItems) == "function" then
-					songScroll:setItems({})
+	for _, installed in ipairs(targets) do
+		step("category:" .. installed.modName, function()
+			local selector = refs.selector
+			local cat = installed.category
+			local curSong = rawget(selector, "curSong")
+			if type(curSong) == "table" and rawget(curSong, "category") == cat then
+				local deselect = selector.deselectSong
+				if type(deselect) == "function" then
+					selector:deselectSong()
 				end
 			end
-		end
-		rawset(selector, "curDiff", nil)
-		pcall(function()
-			selector:renderMods()
+			local wasCurrent = rawget(selector, "curCat") == cat
+			removeValue(rawget(selector, "categories"), cat)
+			removeValue(rawget(selector, "mods"), cat)
+			removeValue(rawget(selector, "folders"), cat)
+			for _, songTable in ipairs(installed.songTables) do
+				removeValue(rawget(selector, "songs"), songTable)
+			end
+			if wasCurrent then
+				local previous = installed.previousCategory
+				local categories = rawget(selector, "categories")
+				local previousStillPresent = type(categories) == "table"
+					and type(previous) == "table"
+					and table.find(categories, previous) ~= nil
+				if previousStillPresent then
+					local selectCategory = selector.selectCategory
+					if type(selectCategory) == "function" then
+						selectCategory(selector, previous)
+					end
+				else
+					rawset(selector, "curCat", nil)
+					local songScroll = rawget(selector, "songScroll")
+					if type(songScroll) == "table" and type(songScroll.setItems) == "function" then
+						songScroll:setItems({})
+					end
+				end
+			end
+			rawset(selector, "curDiff", nil)
+			pcall(function()
+				selector:renderMods()
+			end)
 		end)
-	end)
-	step("registry", function()
-		local songIds = refs.songIds
-		if rawget(songIds, installed.modName) == installed.entry then
-			rawset(songIds, installed.modName, installed.prevEntry)
-		end
-	end)
+		step("registry:" .. installed.modName, function()
+			local songIds = refs.songIds
+			if rawget(songIds, installed.modName) == installed.entry then
+				rawset(songIds, installed.modName, installed.prevEntry)
+			end
+		end)
+	end
+	local remainingCount = 0
+	for _ in pairs(M._installedMods) do
+		remainingCount += 1
+	end
+	remainingCount -= #targets
 	step("fireServer", function()
+		if remainingCount > 0 then
+			return
+		end
 		if not restoreFirePatch() then
 			error("fireServer wrapper was superseded or could not be restored")
 		end
@@ -2868,6 +2915,9 @@ function M.uninstall()
 		end
 	end)
 	step("global-slot", function()
+		if remainingCount > 0 then
+			return
+		end
 		if executor[GLOBAL_KEY] == M then
 			executor[GLOBAL_KEY] = nil
 		end
@@ -2875,9 +2925,25 @@ function M.uninstall()
 
 	rep.ok = allOk
 	if allOk then
-		M._installed = nil
-		M._refs = nil
-		rep.stage = "uninstalled"
+		for _, target in ipairs(targets) do
+			M._installedMods[target.modName] = nil
+		end
+		local remaining: any = nil
+		for _, rec in pairs(M._installedMods) do
+			remaining = rec
+			break
+		end
+		if remaining ~= nil then
+			M._installed = remaining
+			M._basePath = remaining.basePath
+			M._modName = remaining.modName
+			rep.stage = "uninstalled-partial"
+			rep.remainingMod = remaining.modName
+		else
+			M._installed = nil
+			M._refs = nil
+			rep.stage = "uninstalled"
+		end
 		rep.note = "An added difficulty type (if any) stays registered in the selector; there is no removal API."
 	else
 		rep.stage = "cleanup-incomplete"
@@ -2893,9 +2959,56 @@ function M.preflight()
 	return ok, rep
 end
 
+local function installedModRecords(): { any }
+	local records: { any } = {}
+	if type(M._installedMods) == "table" then
+		for _, rec in pairs(M._installedMods) do
+			table.insert(records, rec)
+		end
+	end
+	table.sort(records, function(a: any, b: any): boolean
+		return a.modName < b.modName
+	end)
+	return records
+end
+
+local function findInstalledModForSong(songQuery: any): any
+	for _, rec in ipairs(installedModRecords()) do
+		local manifest = loadManifest(rec.basePath)
+		if manifest ~= nil then
+			local song = findSong(manifest, songQuery)
+			if song ~= nil then
+				return rec
+			end
+		end
+	end
+	return nil
+end
+
 function M.play(songQuery: any, opts: any)
 	opts = opts or {}
-	return startLocalPlay(songQuery, opts.difficulty or opts.diff, opts.rate)
+	local diffArg = opts.difficulty or opts.diff
+	local rateArg = opts.rate
+	local namedMod = opts.modName or opts.mod
+	if namedMod ~= nil then
+		return startLocalPlay(tostring(namedMod), songQuery, diffArg, rateArg)
+	end
+	local rec = findInstalledModForSong(songQuery)
+	if rec == nil and (type(M._installedMods) ~= "table" or M._installedMods[DEFAULT_MOD_NAME] == nil) then
+		M.install({ basePath = DEFAULT_BASE_PATH, modName = DEFAULT_MOD_NAME })
+		rec = findInstalledModForSong(songQuery)
+	end
+	if rec == nil then
+		rec = M._installedMods ~= nil and M._installedMods[M._modName] or nil
+	end
+	if rec == nil then
+		M.install({ basePath = M._basePath, modName = M._modName })
+		rec = M._installedMods[M._modName]
+	end
+	if rec == nil then
+		return startLocalPlay(M._modName, songQuery, diffArg, rateArg)
+	end
+	return startLocalPlay(rec.modName, songQuery, diffArg, rateArg)
 end
 
 function M.soloStage()
@@ -2924,13 +3037,22 @@ function M.soloStage()
 end
 
 function M.status()
+	local mods: { any } = {}
+	for _, rec in ipairs(installedModRecords()) do
+		table.insert(mods, {
+			modName = rec.modName,
+			basePath = rec.basePath,
+			songCount = type(rec.songTables) == "table" and #rec.songTables or nil,
+		})
+	end
 	return {
 		version = M.VERSION,
-		installed = M._installed ~= nil,
+		installed = #mods > 0,
+		mods = mods,
 		playing = activeCtx ~= nil,
 		phase = activeCtx ~= nil and activeCtx.phase or "idle",
-		modName = M._modName,
-		basePath = M._basePath,
+		modName = activeCtx ~= nil and activeCtx.modName or M._modName,
+		basePath = activeCtx ~= nil and activeCtx.basePath or M._basePath,
 		guard = { installed = guard.installed, active = guard.active, blocked = guard.blocked, samples = guard.samples },
 		fireServer = {
 			installed = firePatch.installed,
@@ -2945,28 +3067,36 @@ function M.status()
 end
 
 function M.listSongs()
-	local manifest, err = loadManifest(M._basePath)
-	if manifest == nil then
-		return { ok = false, error = err }
-	end
 	local out: { any } = {}
-	for i, song in ipairs(rawget(manifest, "songs")) do
-		if type(song) == "table" then
-			local diffs: { any } = {}
-			local rawDiffs = rawget(song, "difficulties")
-			if type(rawDiffs) == "table" then
-				for _, d in ipairs(rawDiffs) do
-					if type(d) == "table" then
-						table.insert(diffs, tostring(rawget(d, "id") or rawget(d, "name") or "?"))
+	local records = installedModRecords()
+	if #records == 0 then
+		records = { { modName = M._modName, basePath = M._basePath } }
+	end
+	for _, rec in ipairs(records) do
+		local manifest, err = loadManifest(rec.basePath)
+		if manifest == nil then
+			return { ok = false, error = err }
+		end
+		for i, song in ipairs(rawget(manifest, "songs")) do
+			if type(song) == "table" then
+				local diffs: { any } = {}
+				local rawDiffs = rawget(song, "difficulties")
+				if type(rawDiffs) == "table" then
+					for _, d in ipairs(rawDiffs) do
+						if type(d) == "table" then
+							table.insert(diffs, tostring(rawget(d, "id") or rawget(d, "name") or "?"))
+						end
 					end
 				end
+				table.insert(out, {
+					modName = rec.modName,
+					basePath = rec.basePath,
+					id = songIdOf(song, i),
+					title = tostring(rawget(song, "title") or ""),
+					bpm = tonumber(rawget(song, "bpm")),
+					difficulties = diffs,
+				})
 			end
-			table.insert(out, {
-				id = songIdOf(song, i),
-				title = tostring(rawget(song, "title") or ""),
-				bpm = tonumber(rawget(song, "bpm")),
-				difficulties = diffs,
-			})
 		end
 	end
 	return { ok = true, count = #out, songs = out }

@@ -31,13 +31,14 @@ Execute the loader file, then:
 ```lua
 local loader = <returned module>          -- also getgenv().__PFNCustomSongsLoader
 loader.preflight()                        -- read-only gates; check .lastReport
-loader.install()                          -- registry entry + selector category + dispatch patch
-loader.listSongs()                        -- manifest songs/difficulties
+loader.install()                          -- default pack (PFNCustomSongs/ImportedMod)
+loader.install({basePath="PFNCustomSongs/FrenemyImport", modName="FrenemySongs"})
+loader.listSongs()                        -- all installed packs' songs/difficulties
 loader.soloStage()                        -- read-only solo Speaker context check
 loader.play("paco")                       -- only from a real solo Speaker spot/selector
-loader.status()                           -- phase, guard/fireServer counters, last report
+loader.status()                           -- phase, guard/fireServer counters, mods, last report
 loader.stop()                             -- end current local song and tear down
-loader.uninstall()                        -- stop + remove category/registry/hooks
+loader.uninstall("FrenemySongs")          -- remove one pack; uninstall() removes all
 ```
 
 - Supported entry flow: walk to a solo Speaker yourself, choose BF (R) or Dad
@@ -48,8 +49,12 @@ loader.uninstall()                        -- stop + remove category/registry/hoo
   while idle. On local Play it hides Afternight's selector through the local
   `SetSongSelector(false)` handler; it suppresses that handler's
   Favorites/Recents writes and blocks/counts all remote sends during the run.
-- Direct `play(songIdOrTitle, {difficulty=..., rate=...})` auto-installs
-  first but still requires that same solo Speaker context; arbitrary-place
+- Multiple packs can be installed side by side (one selector category and
+  registry entry each); Play routing dispatches by category mod name, and
+  `uninstall(modName)` removes just that pack.
+- Direct `play(songIdOrTitle, {difficulty=..., rate=...})` finds the
+  installed pack containing the song (installing the default pack if none
+  does) but still requires that same solo Speaker context; arbitrary-place
   plays from the lobby are rejected as `no-solo-stage`.
 - Re-executing the file cleans up the previous instance (stop, category,
   registry, hooks) before the new one is used.
