@@ -1009,9 +1009,12 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
             common_h = max(h for _w, h, _p in decoded_steps.values())
             for label, (w, h, pixels) in decoded_steps.items():
                 canvas = bytearray(common_w * common_h * 4)
+                # Bottom-align: GF's feet stay planted across steps; the
+                # taller Go frame's extra height is the sign above her.
+                y_offset = common_h - h
                 for row in range(h):
                     src = row * w * 4
-                    dst = row * common_w * 4
+                    dst = (row + y_offset) * common_w * 4
                     canvas[dst:dst + w * 4] = pixels[src:src + w * 4]
                 cropped_steps[label] = _write_png_rgba(common_w, common_h, bytes(canvas))
         steps_map: dict[str, str] = {}
