@@ -995,6 +995,25 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
             destination = f"Assets/Countdown/sounds/{sound_path.name}"
             artifacts[destination] = (sound_path, sources.add(sound_path))
             countdown_manifest["sounds"][label] = destination
+        # Normalize every step onto one common canvas (full-frame origin at
+        # top-left). Afternight fits each step image into the same label, so
+        # without this the taller Go frame (867px) would shrink GF relative
+        # to the 675px number frames.
+        decoded_steps: dict[str, tuple[int, int, bytearray]] = {}
+        for label, data in cropped_steps.items():
+            dec = _read_png_rgba(data)
+            if dec is not None:
+                decoded_steps[label] = dec
+        if decoded_steps:
+            common_w = max(w for w, _h, _p in decoded_steps.values())
+            common_h = max(h for _w, h, _p in decoded_steps.values())
+            for label, (w, h, pixels) in decoded_steps.items():
+                canvas = bytearray(common_w * common_h * 4)
+                for row in range(h):
+                    src = row * w * 4
+                    dst = row * common_w * 4
+                    canvas[dst:dst + w * 4] = pixels[src:src + w * 4]
+                cropped_steps[label] = _write_png_rgba(common_w, common_h, bytes(canvas))
         steps_map: dict[str, str] = {}
         for label in ("three", "two", "one", "go"):
             if label in cropped_steps:
