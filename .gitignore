@@ -1,0 +1,31 @@
+# Local investigation captures and decompiled third-party code.
+/evidence/local/
+/evidence/decompiled/
+
+# User-supplied mod packs, music, and generated deployment files.
+/content/
+/build/
+/dist/
+/deploy/
+/workspace/
+/CodenameEngine-main.zip
+/FNFModTest (Uses Codename Engine)/
+
+# Local settings and credentials.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.log
+
+# Python and editor scratch.
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.vscode/
+.idea/
+.cursor/
+Thumbs.db
+.DS_Store

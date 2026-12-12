@@ -1,0 +1,9 @@
+song,bpm,opponent_notes,player_notes,extra_notes,events,audio_files,chart_sha256
+backrooms,90,270,266,0,Camera Movement=25,song/Inst.ogg; song/Voices-bf.ogg; song/Voices-opp.ogg,c78cbcd5dc9a332a008b23b14b4b1996cbed3d4632465f5ab5919f36139d6772
+ena,160,309,311,0,Camera Movement=34,song/Inst.ogg; song/Voices.ogg,77e76b02a2d95aa592c615643ca7fb53e1dd59ed23e206a08aec22ef87c06fce
+firebrand,150,296,235,0,Camera Movement=14; HScript Call=11; Play Animation=2; Camera Modulo Change=2; BPM Change=1,song/Inst.ogg; song/Voices.ogg,d923c8717012a6612c5ab9bdfde51f240543b0a65ada96376391a6fc92fe2324
+funk101,138,388,362,0,Camera Movement=16,song/Inst.ogg; song/Voices-bf.ogg; song/Voices-senpai.ogg,14a255075e7d6a983b6a53bbc15ed2505ec8e21149fe5460a25a04f1d4b7dead
+memory card,140,467,461,0,Camera Movement=78,song/Inst.ogg; song/Voices.ogg,f4004ac0896847c60f7d26dd03f4afed77038396e2c3b674054b053ce7b4dfb6
+oh brother,92.5,338,349,0,Camera Movement=26; BPM Change=1; Scroll Speed Change=2,song/Inst.ogg; song/Voices-bf.ogg; song/Voices-bro.ogg,6c5a832b0d2b3eb18b14376c302b34f16e78a6c7291b09b6897c2515a7917647
+paco,150,320,225,0,Camera Movement=16,song/Inst.ogg; song/Voices.ogg,b59e25e07fb919361038fd1634c930aa608e75b9900690a71cf6c0192b71f89f
+snowed in,130.0,243,355,0,Camera Movement=24; Camera Modulo Change=3,song/Inst.ogg; song/Voices.ogg,f74ff803018319ad8cb31719969ee00940bea6ea54eb498993f422b0787d2fc4

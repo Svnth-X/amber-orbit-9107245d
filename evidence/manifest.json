@@ -1,0 +1,243 @@
+{
+  "schema": "pfn-investigation/1",
+  "date": "2026-12-12",
+  "target": {
+    "name": "Project: Afternight",
+    "place_id": 13042495892,
+    "universe_id": 4557322431,
+    "place_version": 1028
+  },
+  "executor": "Frost 3.7.10",
+  "proxy": {
+    "version": "0.3.0",
+    "transport": "workspace-graph",
+    "build": "exec-20261212-173401"
+  },
+  "reference": {
+    "directory": "C:/Users/Administrator/Desktop/Referencesandmods/AfternightCustomSongs",
+    "commit": "8e90f9c",
+    "player_version": "2.4.1",
+    "modified": false
+  },
+  "capture_inputs": [
+    {
+      "path": "C:\\Users\\Administrator\\.local\\share\\opencode\\tool-output\\tool_26b468598001HczNqBskn4OgrD",
+      "sha256": "071fdbe60c3fc990037d33c742d5f10277eefe619bc102fe9852427f4adca1df"
+    },
+    {
+      "path": "C:\\Users\\Administrator\\.local\\share\\opencode\\tool-output\\tool_26b45b5bc001maeyA8jBG46dx6",
+      "sha256": "1aee4478944769d188eb5efe55725c8a27faf7ca3d06d95c500bd8f2f0ea45a2"
+    }
+  ],
+  "coverage": {
+    "remote_total": 159,
+    "remote_counts": {
+      "UnreliableRemoteEvent": 2,
+      "RemoteEvent": 126,
+      "RemoteFunction": 31
+    },
+    "sources_complete_as_returned": true,
+    "game_script_coverage": "Selected replicated/client scripts only; no whole-game completeness claim.",
+    "decompile_caveat": "Decompiler output is recovered source; validate behavioral assumptions at runtime.",
+    "normal_tool_truncation": "Main Client was cut at about 60KB by decompile_script; captured instead through run_script full result transport.",
+    "native_rea_session_opened": false,
+    "gameplay_tested": false,
+    "network_gameplay_tested": false
+  },
+  "sources": [
+    {
+      "name": "AssetReplicator",
+      "selector": "ReplicatedStorage.Modules.Main.AssetReplicator",
+      "path": "evidence/decompiled/AssetReplicator.lua",
+      "bytes": 8021,
+      "split_line_count": 266,
+      "sha256": "c916657670fc7f0293ce9c17d5d651bc90e4155b8d08dd75ae0c6ca3c4a94a34",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "BaseGame",
+      "selector": "ReplicatedStorage.Modules.Engine.VSRG.ChartFixing.BaseGame",
+      "path": "evidence/decompiled/BaseGame.lua",
+      "bytes": 4359,
+      "split_line_count": 142,
+      "sha256": "efb3efa042e31ddbb8f173966dcabe55ec0cb7e7ab1c4bc9cf29f805b776542b",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "CameraFixing",
+      "selector": "ReplicatedStorage.Modules.Engine.VSRG.ChartFixing.CameraFixing",
+      "path": "evidence/decompiled/CameraFixing.lua",
+      "bytes": 1349,
+      "split_line_count": 57,
+      "sha256": "6d3069afbddf9583464c71d9e0422b7fb3e9719076e7a3cab627fb13aca3a7f3",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "Character",
+      "selector": "ReplicatedStorage.Modules.Main.Character",
+      "path": "evidence/decompiled/Character.lua",
+      "bytes": 91176,
+      "split_line_count": 3329,
+      "sha256": "93301acc2f855db9d353c21d4cf3f019919115312aaa13d7ab49c1a5cf0c5a80",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "CharacterReplicator",
+      "selector": "ReplicatedStorage.Modules.Main.CharacterReplicator",
+      "path": "evidence/decompiled/CharacterReplicator.lua",
+      "bytes": 17540,
+      "split_line_count": 614,
+      "sha256": "410878f849bbe4e0250891775f5f70325086c388a94786526681e0bcbe512025",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "ChartConverter",
+      "selector": "ReplicatedStorage.Modules.Engine.VSRG.ChartConverter",
+      "path": "evidence/decompiled/ChartConverter.lua",
+      "bytes": 616,
+      "split_line_count": 32,
+      "sha256": "6dd5856804cbf5044b32e009e5c132fa53f85a8a5f3cb21abe405a279e21fcb6",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "ChartFixing",
+      "selector": "ReplicatedStorage.Modules.Engine.VSRG.ChartFixing",
+      "path": "evidence/decompiled/ChartFixing.lua",
+      "bytes": 1832,
+      "split_line_count": 72,
+      "sha256": "0204163970b6c48734fc7f3e4fad960a75aeeaad69a0756ff6cd6e864f3acd40",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "Client",
+      "selector": "Players.s_v4x.PlayerScripts.Client",
+      "path": "evidence/decompiled/Client.lua",
+      "bytes": 386527,
+      "split_line_count": 11382,
+      "sha256": "66cd47dd0ec8eb20e3df9a507820995af1aceeed1bd995ac7d749516e9baa1ff",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "Conductor",
+      "selector": "ReplicatedStorage.Modules.Main.Conductor",
+      "path": "evidence/decompiled/Conductor.lua",
+      "bytes": 5932,
+      "split_line_count": 208,
+      "sha256": "9cf7098a91b626d4228f9b4206625a47a84f88c129d0431b4b9bca000bb9f709",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "DataManager",
+      "selector": "ReplicatedStorage.Modules.Data.DataManager",
+      "path": "evidence/decompiled/DataManager.lua",
+      "bytes": 50845,
+      "split_line_count": 1914,
+      "sha256": "5972f37f1be9855acfabb9a33eeb76368bb24b537df9b8429c121f2b61b441c5",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "EngineVersion",
+      "selector": "ReplicatedStorage.Modules.Engine.EngineVersion",
+      "path": "evidence/decompiled/EngineVersion.lua",
+      "bytes": 1127,
+      "split_line_count": 56,
+      "sha256": "edd768ba145c5d8f75f2955a8e1313f356e09a34f05f8b97683d32a1206ccff2",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "Events",
+      "selector": "ReplicatedStorage.Modules.ModData.Events",
+      "path": "evidence/decompiled/Events.lua",
+      "bytes": 31357,
+      "split_line_count": 1036,
+      "sha256": "a961b3881bdc34c75722ff6fae743629bc4cbbdb25bc6ad982e4000f21d49f4b",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "Loading",
+      "selector": "ReplicatedStorage.Modules.UI.Loading",
+      "path": "evidence/decompiled/Loading.lua",
+      "bytes": 9660,
+      "split_line_count": 278,
+      "sha256": "a021892571025be747138f3b740fe4a1189336e0f173d46fd761c0c0cec55e8e",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "ModernPsych",
+      "selector": "ReplicatedStorage.Modules.Engine.VSRG.ChartFixing.ModernPsych",
+      "path": "evidence/decompiled/ModernPsych.lua",
+      "bytes": 1150,
+      "split_line_count": 39,
+      "sha256": "b61adf091cadb39e99d887befc44ed0f990ad8b5289c9e330bd998a2e2723d43",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "NetworkFunctions",
+      "selector": "ReplicatedStorage.Modules.Engine.NetworkFunctions",
+      "path": "evidence/decompiled/NetworkFunctions.lua",
+      "bytes": 3043,
+      "split_line_count": 111,
+      "sha256": "a56dadd704807fc2911653045ed97872ad223e6b19aab449a151ce4890ac6134",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "OffsetFixing",
+      "selector": "ReplicatedStorage.Modules.Engine.VSRG.ChartFixing.OffsetFixing",
+      "path": "evidence/decompiled/OffsetFixing.lua",
+      "bytes": 500,
+      "split_line_count": 23,
+      "sha256": "27f2fd3dbce550f6fdb8ff29f304dc88f99453897649c8646674199dbfae372c",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "SongPlayer",
+      "selector": "ReplicatedStorage.Modules.Audio.SongPlayer",
+      "path": "evidence/decompiled/SongPlayer.lua",
+      "bytes": 27544,
+      "split_line_count": 1062,
+      "sha256": "3180d5cd8bac2cead7d27e841b9bb65993fc5a80feeb43f01a3ad245452cb114",
+      "kind": "decompiled-client-visible-code"
+    },
+    {
+      "name": "Codename",
+      "selector": "ReplicatedStorage.Modules.Engine.VSRG.ChartFixing.Codename",
+      "path": "evidence/decompiled/Codename.lua",
+      "bytes": 3595,
+      "split_line_count": 136,
+      "sha256": "cb65021d9d68d604ef28a2a0adc195d124963f7caaeda10ad945b4af7e2a73af",
+      "kind": "decompiled-client-visible-code",
+      "job_id": "job_mxkow9pl_ohlcvf"
+    }
+  ],
+  "supplied_inputs": {
+    "pack_directory": "FNFModTest (Uses Codename Engine)",
+    "summary": "evidence/supplied-pack-summary.csv",
+    "raw_inventory": "evidence/local/supplied-pack-inventory.json",
+    "archive": {
+      "path": "CodenameEngine-main.zip",
+      "bytes": 385159821,
+      "sha256": "9e9ea48723500c2753ce971c0cb585e9051b1d46fa3a1a4626e300bb2c1cf3b3"
+    },
+    "source_members": [
+      {
+        "archive_member": "CodenameEngine-main/source/funkin/backend/chart/ChartData.hx",
+        "path": "evidence/local/codename-source/ChartData.hx",
+        "sha256": "8bc3ee47234cfbe6c5785248e7d92c65e058544dba072f875bda3d9f5251a603",
+        "bytes": 2484
+      },
+      {
+        "archive_member": "CodenameEngine-main/source/funkin/backend/chart/Chart.hx",
+        "path": "evidence/local/codename-source/Chart.hx",
+        "sha256": "ca7ac7da6fc2a02389931bf3cbd0dbd0e2a1cf86a8bcb87ef92e0eecccabd427",
+        "bytes": 14076
+      },
+      {
+        "archive_member": "CodenameEngine-main/source/funkin/game/StrumLine.hx",
+        "path": "evidence/local/codename-source/StrumLine.hx",
+        "sha256": "1e63b1900f6b5faf49da29ee2d6ad8a6a0c18ec6070d624ced7a7c1e8ca8567b",
+        "bytes": 18864
+      }
+    ],
+    "executed": false
+  }
+}

@@ -1,0 +1,335 @@
+{
+  "date": "2026-12-12",
+  "place_id": 13042495892,
+  "place_version": 1028,
+  "format_identity_source_probes": {
+    "charts": [
+      {
+        "ok": true,
+        "name": "legacy_sections",
+        "output": {
+          "song": {
+            "bpm": 120,
+            "song": "pfn_probe",
+            "events": {},
+            "camEvents": [
+              {
+                "Target": 0,
+                "StrumTime": 0,
+                "Position": {
+                  "$type": "Vector2",
+                  "x": 0,
+                  "y": 0,
+                  "value": "0, 0"
+                }
+              },
+              {
+                "Target": 1,
+                "StrumTime": 2000,
+                "Position": {
+                  "$type": "Vector2",
+                  "x": 0,
+                  "y": 0,
+                  "value": "0, 0"
+                }
+              }
+            ],
+            "speed": 2,
+            "notes": [
+              {
+                "mustHitSection": false,
+                "sectionNotes": [
+                  [
+                    0,
+                    0,
+                    0
+                  ],
+                  [
+                    250,
+                    4,
+                    125
+                  ]
+                ]
+              },
+              {
+                "bpm": 180,
+                "sectionNotes": [
+                  [
+                    2000,
+                    0,
+                    0
+                  ],
+                  [
+                    2250,
+                    4,
+                    0
+                  ]
+                ],
+                "mustHitSection": true,
+                "changeBPM": true
+              }
+            ]
+          }
+        }
+      },
+      {
+        "ok": true,
+        "name": "modern_psych_marker",
+        "output": {
+          "song": {
+            "bpm": 120,
+            "song": "pfn_probe",
+            "camEvents": [
+              {
+                "Target": 0,
+                "StrumTime": 0,
+                "Position": {
+                  "$type": "Vector2",
+                  "x": 0,
+                  "y": 0,
+                  "value": "0, 0"
+                }
+              }
+            ],
+            "format": "psych_v1",
+            "notes": [
+              {
+                "mustHitSection": false,
+                "sectionNotes": [
+                  [
+                    0,
+                    4,
+                    0
+                  ],
+                  [
+                    250,
+                    0,
+                    312.5
+                  ]
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "ok": true,
+        "name": "basegame_metadata",
+        "output": {
+          "song": {
+            "bpm": 120,
+            "song": "pfn_probe",
+            "camEvents": {},
+            "speed": 2,
+            "vanillaEvents": [
+              {
+                "e": "BPM Change",
+                "t": 2000,
+                "v": 180
+              }
+            ],
+            "artist": "Probe",
+            "notes": [
+              {
+                "bpm": 120,
+                "altAnim": false,
+                "sectionNotes": [
+                  [
+                    0,
+                    0,
+                    0
+                  ],
+                  [
+                    250,
+                    4,
+                    125
+                  ]
+                ],
+                "typeOfSection": 0,
+                "mustHitSection": true,
+                "sectionBeats": 4,
+                "changeBPM": false
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "identity": {
+      "ok": true,
+      "observed": 2,
+      "restored": true
+    },
+    "sourceLimits": [
+      {
+        "ok": true,
+        "length": 100000,
+        "error": "nil"
+      },
+      {
+        "ok": true,
+        "length": 199999,
+        "error": "nil"
+      },
+      {
+        "ok": false,
+        "length": 200000,
+        "error": "Unable to assign property Source. Provided string length (200000) is greater than or equal to max length (200000)"
+      },
+      {
+        "ok": false,
+        "length": 200001,
+        "error": "Unable to assign property Source. Provided string length (200001) is greater than or equal to max length (200000)"
+      },
+      {
+        "ok": false,
+        "length": 250000,
+        "error": "Unable to assign property Source. Provided string length (250000) is greater than or equal to max length (200000)"
+      }
+    ]
+  },
+  "section_duration_probe": [
+    {
+      "ok": true,
+      "name": "legacy_eight_step_section",
+      "output": {
+        "song": {
+          "bpm": 120,
+          "song": "pfn_probe",
+          "notes": [
+            {
+              "mustHitSection": false,
+              "sectionNotes": [
+                [
+                  0,
+                  0,
+                  0
+                ]
+              ]
+            },
+            {
+              "bpm": 180,
+              "sectionNotes": [
+                [
+                  1000,
+                  0,
+                  0
+                ]
+              ],
+              "mustHitSection": true,
+              "changeBPM": true
+            }
+          ],
+          "camEvents": [
+            {
+              "Target": 0,
+              "StrumTime": 0,
+              "Position": {
+                "$type": "Vector2",
+                "x": 0,
+                "y": 0,
+                "value": "0, 0"
+              }
+            },
+            {
+              "Target": 1,
+              "StrumTime": 1000,
+              "Position": {
+                "$type": "Vector2",
+                "x": 0,
+                "y": 0,
+                "value": "0, 0"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "ok": true,
+      "name": "normalized_two_beat_section",
+      "output": {
+        "song": {
+          "bpm": 120,
+          "song": "pfn_probe",
+          "notes": [
+            {
+              "sectionBeats": 2,
+              "mustHitSection": false,
+              "sectionNotes": [
+                [
+                  0,
+                  0,
+                  0
+                ]
+              ]
+            },
+            {
+              "bpm": 180,
+              "sectionNotes": [
+                [
+                  1000,
+                  0,
+                  0
+                ]
+              ],
+              "mustHitSection": true,
+              "changeBPM": true
+            }
+          ],
+          "camEvents": [
+            {
+              "Target": 0,
+              "StrumTime": 0,
+              "Position": {
+                "$type": "Vector2",
+                "x": 0,
+                "y": 0,
+                "value": "0, 0"
+              }
+            },
+            {
+              "Target": 1,
+              "StrumTime": 1000,
+              "Position": {
+                "$type": "Vector2",
+                "x": 0,
+                "y": 0,
+                "value": "0, 0"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "local_audio_probe": {
+    "reason": "ready",
+    "played": false,
+    "timeLength": 0.1,
+    "isReady": true,
+    "scratchRemoved": true,
+    "contentType": "Content",
+    "uri": "rbxasset://mVClO4xOJh/6e54eadfe2a8d355.wav",
+    "expectedLength": 0.1
+  },
+  "capability_behavior_verification": {
+    "source": "Frost get_capabilities(verify=true) tool result, 2026-12-12",
+    "provenance": "Manually transcribed from an earlier successful tool response; not contained in the two hashed capture inputs.",
+    "verified": 28,
+    "failed": 0,
+    "unverified": 24,
+    "cleanup_errors": [],
+    "note": "Later availability-only snapshot does not retain behavioral verification flags."
+  },
+  "idle_remote_capture": {
+    "provenance": "Manually transcribed from remote_spy read/stop responses; not contained in the two hashed capture inputs.",
+    "incoming": true,
+    "include_own": false,
+    "total": 0,
+    "calls": [],
+    "stopped": true,
+    "coverage": "Short idle window only; no song playback or server behavior proof.",
+    "limitation": "An additional anonymous callback remained visible after spy stop; ownership unconfirmed."
+  }
+}

@@ -1,0 +1,148 @@
+{
+  "date": "2026-12-12",
+  "place_id": 13042495892,
+  "place_version": 1028,
+  "workspace_version": "1.9.2",
+  "workspace_update": "Cutie Beam",
+  "engine_module_version": "1.9.1",
+  "state": {
+    "registry": [
+      {
+        "audioKind": "table",
+        "mod": "Super Funkin' Galaxy",
+        "fields": [
+          "Audio"
+        ],
+        "song": "MAJOR BURROWS"
+      },
+      {
+        "audioKind": "table",
+        "mod": "FLAVOR FOLEY",
+        "fields": [
+          "Audio"
+        ],
+        "song": "Human"
+      },
+      {
+        "audioKind": "table",
+        "mod": "FNF x Hero's Journey",
+        "fields": [
+          "Audio"
+        ],
+        "song": "Tutorial (Kiki Mix)"
+      }
+    ],
+    "registryCount": 392,
+    "songPlayer": {
+      "paths": 0,
+      "timeLength": -1,
+      "paused": true,
+      "audios": 0
+    },
+    "stageRemote": "nil",
+    "pools": {
+      "Strumlines": 0,
+      "Notes": 0,
+      "Strums": 0,
+      "UnspawnedNotes": 0
+    },
+    "settings": {
+      "ScagJPT": false,
+      "AutomaticBotplay": false,
+      "SVChanges": true,
+      "MedalAutoclip": true,
+      "DieOnHealthLoss": false,
+      "ShowResults": true,
+      "UseOttoBotplay": false,
+      "FakeOpponentInput": true,
+      "JudgementStyle": "Afternight"
+    },
+    "state": {
+      "inSong": false,
+      "loadedSong": false,
+      "inSongSelect": false
+    },
+    "capabilities": {
+      "loadstring": "function",
+      "setthreadidentity": "function",
+      "getcustomasset": "function",
+      "isfolder": "function",
+      "makefolder": "function",
+      "getthreadidentity": "function"
+    },
+    "identity": 8
+  },
+  "locators": {
+    "functions": {
+      "startSong": {
+        "source": "Players.s_v4x.PlayerScripts.Client",
+        "line": 9447
+      },
+      "endSong": {
+        "source": "Players.s_v4x.PlayerScripts.Client",
+        "line": 9929
+      },
+      "parseChart": {
+        "source": "Players.s_v4x.PlayerScripts.Client",
+        "line": 5311
+      },
+      "loadSong": {
+        "source": "Players.s_v4x.PlayerScripts.Client",
+        "line": 8097
+      },
+      "abruptGameEnd": {
+        "source": "Players.s_v4x.PlayerScripts.Client",
+        "line": 6634
+      }
+    },
+    "upvalue_shapes": [
+      {
+        "role": "modules",
+        "observed_index": 3,
+        "shape_keys": [
+          "NetworkFunctions",
+          "songIds"
+        ]
+      },
+      {
+        "role": "state",
+        "observed_index": 5,
+        "shape_keys": [
+          "inSong",
+          "loadedSong"
+        ]
+      },
+      {
+        "role": "globals",
+        "observed_index": 6,
+        "shape_keys": [
+          "UnspawnedNotes",
+          "parseChart"
+        ]
+      },
+      {
+        "role": "options",
+        "observed_index": 17,
+        "shape_keys": [
+          "skipCountdown",
+          "useGimmicks",
+          "useModcharts"
+        ]
+      },
+      {
+        "role": "songPlayer",
+        "observed_index": 55,
+        "shape_keys": [
+          "audios",
+          "paths",
+          "paused",
+          "timeLength"
+        ]
+      }
+    ],
+    "indices_are_stable_contracts": false,
+    "complete_local_capture": "evidence/local/runtime_locators_complete.json"
+  },
+  "evidence_type": "live-read-only-introspection",
+  "gameplay_handlers_called": false
+}

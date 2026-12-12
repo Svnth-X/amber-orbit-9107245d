@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-12",
+  "tool": "Frost run_script",
+  "job_id": "job_mxkp2jc4_ulm6yq",
+  "source": "experiments/probes/preflight.luau",
+  "source_bytes": 4699,
+  "elapsed_ms": 6,
+  "result": {
+    "ok": true,
+    "placeId": 13042495892,
+    "placeVersion": 1028,
+    "functions": {
+      "loadSong": { "source": "Players.s_v4x.PlayerScripts.Client", "line": 8097 },
+      "parseChart": { "source": "Players.s_v4x.PlayerScripts.Client", "line": 5311 },
+      "startSong": { "source": "Players.s_v4x.PlayerScripts.Client", "line": 9447 },
+      "endSong": { "source": "Players.s_v4x.PlayerScripts.Client", "line": 9929 },
+      "abruptGameEnd": { "source": "Players.s_v4x.PlayerScripts.Client", "line": 6634 }
+    },
+    "state": { "inSong": false, "loadedSong": false, "inSongSelect": false },
+    "pools": { "Notes": 0, "UnspawnedNotes": 0, "Strums": 0, "Strumlines": 0 },
+    "stageRemote": "nil",
+    "songPlayer": { "paused": true, "timeLength": -1, "paths": 0, "audios": 0 },
+    "blockers": []
+  },
+  "transport_note": "The empty blockers table arrived as {}; represented here as an empty array.",
+  "temporary_deploy_file_removed": true,
+  "source_transport_byte_count_matches_disk": true,
+  "gameplay_handlers_called": false
+}
