@@ -1,0 +1,2693 @@
+--!strict
+-- PFN Custom FNF songs: local loader for the imported Codename pack.
+--
+-- Adds one category to Afternight's native song selector and plays a selected
+-- imported chart locally through the game's own loadSong/Start path. It never
+-- uploads audio, never calls catalog/score/persistence/gameplay remotes on
+-- purpose, and never executes Haxe/HScript/Lua from the pack: chart JSON is
+-- data, whitelisted HScript calls are counted no-ops (see README.md).
+--
+-- Locators are resolved by name/shape only (getsenv names, upvalue table
+-- shapes, getgc DataManager shape). No source line or upvalue index is used.
+-- Executing this file only defines the module (and cleans up a previous
+-- instance from an earlier execution); call install()/play() explicitly.
+
+local EXPECTED_PLACE_ID = 13042495892
+local GAME_IDENTITY = 2
+local DEFAULT_BASE_PATH = "PFNCustomSongs/ImportedMod"
+local DEFAULT_MOD_NAME = "PFNCustomSongs"
+local MAX_SOURCE_CHARS = 190000
+local HEALTH_DRAIN = 0.03
+local HEALTH_FLOOR = 0.2
+local SOLO_SPOT_MAX_DIST = 18
+local GLOBAL_KEY = "__PFNCustomSongsLoader"
+
+-- Executor API access: prefer the shared executor global table (getgenv),
+-- fall back to plain globals. All are validated before use.
+local executor: any = nil
+if type(getgenv) == "function" then
+	local okGen, gen = pcall(getgenv)
+	if okGen and type(gen) == "table" then
+		executor = gen
+	end
+end
+if type(executor) ~= "table" then
+	executor = _G
+end
+
+local function ex(name: string): any
+	local v = rawget(executor, name)
+	if v ~= nil then
+		return v
+	end
+	local ok, v2 = pcall(function()
+		return executor[name]
+	end)
+	if ok then
+		return v2
+	end
+	return nil
+end
+
+local readfileFn: any = ex("readfile")
+local getcustomassetFn: any = ex("getcustomasset")
+local hookmetamethodFn: any = ex("hookmetamethod")
+local getnamecallmethodFn: any = ex("getnamecallmethod")
+local getthreadidentityFn: any = ex("getthreadidentity")
+local setthreadidentityFn: any = ex("setthreadidentity")
+local getgcFn: any = ex("getgc")
+local getsenvFn: any = ex("getsenv")
+local getrawmetatableFn: any = ex("getrawmetatable")
+local newcclosureFn: any = ex("newcclosure")
+local globalRequire: any = require
+
+local M: any = {
+	VERSION = "1.0.0",
+	playing = false,
+	lastReport = nil,
+	_basePath = DEFAULT_BASE_PATH,
+	_modName = DEFAULT_MOD_NAME,
+	_installed = nil,
+	_refs = nil,
+	_dataManager = nil,
+	_dataTable = nil,
+	_addedDifficulties = {},
+	_reexecCleanup = nil,
+}
+
+local activeCtx: any = nil
+local manifestCache: any = nil
+
+local function countKeys(t: any): number
+	if type(t) ~= "table" then
+		return -1
+	end
+	local n = 0
+	for _ in pairs(t) do
+		n += 1
+	end
+	return n
+end
+
+local function atGameIdentity(fn: any): (boolean, any)
+	if type(setthreadidentityFn) ~= "function" then
+		return false, "setthreadidentity unavailable"
+	end
+	local before: any = nil
+	if type(getthreadidentityFn) == "function" then
+		local okGet, v = pcall(getthreadidentityFn)
+		if okGet then
+			before = v
+		end
+	end
+	local okSet, setErr = pcall(setthreadidentityFn, GAME_IDENTITY)
+	if not okSet then
+		return false, "setthreadidentity(" .. GAME_IDENTITY .. ") failed: " .. tostring(setErr)
+	end
+	local ok, res = xpcall(fn, debug.traceback)
+	if before ~= nil then
+		local okRestore, restoreErr = pcall(setthreadidentityFn, before)
+		if not okRestore then
+			return false, "thread identity restore failed: " .. tostring(restoreErr)
+		end
+	end
+	return ok, res
+end
+
+-- ---------------------------------------------------------------------------
+-- Locators (name/shape only)
+-- ---------------------------------------------------------------------------
+
+local function upvalueValues(fn: any): { any }
+	local out: { any } = {}
+	if type(debug.getupvalues) == "function" then
+		local ok, t = pcall(debug.getupvalues, fn)
+		if ok and type(t) == "table" then
+			for _, v in pairs(t) do
+				table.insert(out, v)
+			end
+			return out
+		end
+	end
+	local okInfo, count = pcall(debug.info, fn, "u")
+	if okInfo and type(count) == "number" then
+		for i = 1, count do
+			local ok, a, b = pcall(debug.getupvalue, fn, i)
+			if ok then
+				if type(a) == "string" then
+					table.insert(out, b)
+				else
+					table.insert(out, a)
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Classify engine tables by the keys they carry. Returns modules, state,
+-- gameplay globals and a list of ambiguity problems.
+local function classifyCandidates(candidates: { any }): (any, any, any, { string })
+	local modules: any = nil
+	local state: any = nil
+	local globalsRef: any = nil
+	local problems: { string } = {}
+	for _, v in candidates do
+		if type(v) ~= "table" then
+			continue
+		end
+		if type(rawget(v, "NetworkFunctions")) == "table" and type(rawget(v, "songIds")) == "table" then
+			if modules == nil then
+				modules = v
+			elseif modules ~= v then
+				table.insert(problems, "modules-table-ambiguous")
+			end
+		end
+		if type(rawget(v, "loadedSong")) == "boolean" and type(rawget(v, "inSong")) == "boolean" then
+			if state == nil then
+				state = v
+			elseif state ~= v then
+				table.insert(problems, "state-table-ambiguous")
+			end
+		end
+		if type(rawget(v, "parseChart")) == "function" and type(rawget(v, "UnspawnedNotes")) == "table" then
+			if globalsRef == nil then
+				globalsRef = v
+			elseif globalsRef ~= v then
+				table.insert(problems, "globals-table-ambiguous")
+			end
+		end
+	end
+	return modules, state, globalsRef, problems
+end
+
+local function findDataManager(): (any, any)
+	if M._dataManager ~= nil and M._dataTable ~= nil then
+		return M._dataManager, M._dataTable
+	end
+	if type(getgcFn) ~= "function" then
+		return nil, nil
+	end
+	local okGc, gc = pcall(getgcFn, true)
+	if not okGc or type(gc) ~= "table" then
+		return nil, nil
+	end
+	local found: any = nil
+	local foundData: any = nil
+	for _, v in gc do
+		if type(v) ~= "table" then
+			continue
+		end
+		if type(rawget(v, "GetData")) ~= "function" or type(rawget(v, "SetData")) ~= "function" then
+			continue
+		end
+		local okData, data = pcall(function()
+			return v:GetData()
+		end)
+		if not okData or type(data) ~= "table" then
+			continue
+		end
+		if type(rawget(data, "FakeOpponentInput")) ~= "boolean" then
+			continue
+		end
+		if found == nil then
+			found, foundData = v, data
+		elseif found ~= v then
+			return nil, nil
+		end
+	end
+	if found ~= nil then
+		M._dataManager, M._dataTable = found, foundData
+	end
+	return found, foundData
+end
+
+local function resolveLocators(): (any, string?)
+	if M._refs ~= nil then
+		return M._refs, nil
+	end
+	if type(game) ~= "userdata" and game == nil then
+		return nil, "game unavailable"
+	end
+	local players = game:GetService("Players")
+	local localPlayer = players.LocalPlayer
+	if localPlayer == nil then
+		return nil, "LocalPlayer unavailable"
+	end
+	local playerScripts = localPlayer:FindFirstChild("PlayerScripts")
+	local client = playerScripts and playerScripts:FindFirstChild("Client")
+	if client == nil then
+		return nil, "PlayerScripts.Client unavailable"
+	end
+	if type(getsenvFn) ~= "function" then
+		return nil, "getsenv unavailable"
+	end
+	local okEnv, env = pcall(getsenvFn, client)
+	if not okEnv or type(env) ~= "table" then
+		return nil, "getsenv(Client) failed: " .. tostring(env)
+	end
+	local loadSong = rawget(env, "loadSong")
+	if type(loadSong) ~= "function" then
+		return nil, "env.loadSong missing"
+	end
+	local modules, state, globalsRef, problems = classifyCandidates(upvalueValues(loadSong))
+	if modules == nil or state == nil or globalsRef == nil then
+		-- Fallback: same shape classification over the GC.
+		if type(getgcFn) == "function" then
+			local okGc, gc = pcall(getgcFn, true)
+			if okGc and type(gc) == "table" then
+				local list: { any } = {}
+				for _, v in gc do
+					table.insert(list, v)
+				end
+				local m2, s2, g2, p2 = classifyCandidates(list)
+				modules = modules or m2
+				state = state or s2
+				globalsRef = globalsRef or g2
+				for _, p in p2 do
+					table.insert(problems, p)
+				end
+			end
+		end
+	end
+	if #problems > 0 then
+		return nil, "ambiguous locators: " .. table.concat(problems, ",")
+	end
+	if modules == nil then
+		return nil, "modules table (NetworkFunctions+songIds) not found"
+	end
+	if state == nil then
+		return nil, "state table (loadedSong+inSong) not found"
+	end
+	if globalsRef == nil then
+		return nil, "gameplay globals (parseChart+UnspawnedNotes) not found"
+	end
+	local selectorModule = rawget(modules, "SongSelect")
+	local selector = nil
+	if type(selectorModule) == "table" then
+		selector = rawget(selectorModule, "mainSS")
+	end
+	local dataManager, dataTable = findDataManager()
+	local refs: any = {
+		env = env,
+		loadSong = loadSong,
+		modules = modules,
+		state = state,
+		globals = globalsRef,
+		selector = selector,
+		selectorModule = selectorModule,
+		networkFunctions = rawget(modules, "NetworkFunctions"),
+		songIds = rawget(modules, "songIds"),
+		dataManager = dataManager,
+		dataTable = dataTable,
+	}
+	M._refs = refs
+	return refs, nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Workspace files (executor-relative; no "Workspace/" prefix in game calls)
+-- ---------------------------------------------------------------------------
+
+local function joinPath(base: string, rel: string): string
+	local r = rel:gsub("\\", "/")
+	while string.sub(r, 1, 1) == "/" do
+		r = string.sub(r, 2)
+	end
+	return base .. "/" .. r
+end
+
+local function isSafeRel(rel: any): boolean
+	if type(rel) ~= "string" or rel == "" then
+		return false
+	end
+	if string.sub(rel, 1, 1) == "/" or string.sub(rel, 1, 1) == "\\" then
+		return false
+	end
+	if string.find(rel, ":", 1, true) or string.find(rel, "\\", 1, true) then
+		return false
+	end
+	if string.match(rel, "^[%w%._/%-]+$") == nil then
+		return false
+	end
+	for seg in string.gmatch(rel, "[^/]+") do
+		if seg == ".." or seg == "." then
+			return false
+		end
+	end
+	if string.find(rel, "//", 1, true) ~= nil then
+		return false
+	end
+	return true
+end
+
+local function readWorkspaceText(path: string): (boolean, string)
+	if type(readfileFn) ~= "function" then
+		return false, "readfile unavailable"
+	end
+	local ok, txt = pcall(readfileFn, path)
+	if ok and type(txt) == "string" then
+		return true, txt
+	end
+	return false, tostring(txt)
+end
+
+local function decodeJson(text: string): (boolean, any)
+	local ok, decoded = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(text)
+	end)
+	if ok then
+		return true, decoded
+	end
+	return false, decoded
+end
+
+local function loadManifest(basePath: string): (any, string?)
+	if manifestCache ~= nil and manifestCache.basePath == basePath then
+		return manifestCache.data, nil
+	end
+	local okRead, textOrErr = readWorkspaceText(joinPath(basePath, "manifest.json"))
+	if not okRead then
+		return nil, "manifest read failed (" .. joinPath(basePath, "manifest.json") .. "): " .. textOrErr
+	end
+	local okDec, decoded = decodeJson(textOrErr)
+	if not okDec or type(decoded) ~= "table" then
+		return nil, "manifest JSON decode failed: " .. tostring(decoded)
+	end
+	local songs = rawget(decoded, "songs")
+	if rawget(decoded, "schema") ~= "pfn-mod/1" then
+		return nil, "manifest schema must be pfn-mod/1"
+	end
+	if type(songs) ~= "table" or #songs == 0 then
+		return nil, "manifest has no songs array"
+	end
+	manifestCache = { basePath = basePath, data = decoded }
+	return decoded, nil
+end
+
+local function findSong(manifest: any, query: any): (any, any)
+	local songs = rawget(manifest, "songs")
+	if type(songs) ~= "table" then
+		return nil, nil
+	end
+	local q = string.lower(tostring(query or ""))
+	for i, song in ipairs(songs) do
+		if type(song) == "table" then
+			local id = string.lower(tostring(rawget(song, "id") or ""))
+			local title = string.lower(tostring(rawget(song, "title") or ""))
+			local sourceName = string.lower(tostring(rawget(song, "sourceName") or ""))
+			if q == id or q == title or q == sourceName then
+				local origId = rawget(song, "id") or rawget(song, "title") or rawget(song, "sourceName")
+				local key = type(origId) == "string" and origId ~= "" and origId or ("song" .. tostring(i))
+				return song, key
+			end
+		end
+	end
+	return nil, nil
+end
+
+local function findDifficultyEntry(song: any, query: any): any
+	local diffs = rawget(song, "difficulties")
+	if type(diffs) ~= "table" or #diffs == 0 then
+		return nil
+	end
+	if query == nil or query == "" then
+		return diffs[1]
+	end
+	local q = string.lower(tostring(query))
+	for _, d in diffs do
+		if type(d) == "table" then
+			if
+				string.lower(tostring(rawget(d, "id") or "")) == q
+				or string.lower(tostring(rawget(d, "name") or "")) == q
+			then
+				return d
+			end
+		end
+	end
+	return nil
+end
+
+local function songIdOf(song: any, fallback: number): string
+	local id = rawget(song, "id") or rawget(song, "title") or rawget(song, "sourceName")
+	if type(id) == "string" and id ~= "" then
+		return id
+	end
+	return "song" .. tostring(fallback)
+end
+
+-- Canonical difficulty key: reuse an existing Normal-like selector type when
+-- present (native keys are server-defined), otherwise "Normal".
+local function canonicalNormalKey(refs: any): string
+	local selector = refs.selector
+	if type(selector) == "table" then
+		local diffs = rawget(selector, "difficulties")
+		if type(diffs) == "table" then
+			for k in pairs(diffs) do
+				if type(k) == "string" and string.lower(k) == "normal" then
+					return k
+				end
+			end
+		end
+	end
+	return "Normal"
+end
+
+local function canonicalDiffName(refs: any, diffEntry: any): string
+	local requested = tostring(rawget(diffEntry, "name") or rawget(diffEntry, "id") or "normal")
+	if string.lower(requested) == "normal" then
+		return canonicalNormalKey(refs)
+	end
+	return requested
+end
+
+local function ensureDifficultyType(refs: any, name: string): (boolean, string)
+	local selector = refs.selector
+	if type(selector) ~= "table" then
+		return false, "selector unavailable"
+	end
+	local diffs = rawget(selector, "difficulties")
+	if type(diffs) == "table" and rawget(diffs, name) ~= nil then
+		return true, "existing"
+	end
+	local addDifficulty = selector.addDifficulty
+	if type(addDifficulty) ~= "function" then
+		return false, "selector.addDifficulty unavailable"
+	end
+	local ok, err = pcall(function()
+		selector:addDifficulty({
+			name = name,
+			color = ColorSequence.new(Color3.fromRGB(140, 200, 255)),
+			scale = Vector2.new(1, 1),
+			order = 900,
+		})
+	end)
+	if not ok then
+		return false, tostring(err)
+	end
+	M._addedDifficulties[name] = true
+	return true, "added"
+end
+
+local function buildRegistryEntry(refs: any, manifest: any): any
+	local entry: any = { Songs = {}, Metadata = { SkipCountdown = true }, __pfnOwned = true }
+	local songs = rawget(manifest, "songs")
+	for i, song in ipairs(songs) do
+		if type(song) == "table" then
+			local id = songIdOf(song, i)
+			-- Afternight's preview lookup uses the selector/display name
+			-- (title), while loadSong looks up the temporary Song folder
+			-- name (our id). Alias the same tables under id/title/sourceName
+			-- so both paths find the entry.
+			local names: { string } = {}
+			local function addName(v: any)
+				if type(v) == "string" and v ~= "" and table.find(names, v) == nil then
+					table.insert(names, v)
+				end
+			end
+			addName(id)
+			addName(rawget(song, "title"))
+			addName(rawget(song, "sourceName"))
+
+			local songEntry: any = { SkipCountdown = true }
+			for _, name in ipairs(names) do
+				if rawget(entry.Songs, name) == nil then
+					rawset(entry.Songs, name, songEntry)
+				end
+			end
+
+			local diffs = rawget(song, "difficulties")
+			if type(diffs) == "table" then
+				for _, d in diffs do
+					if type(d) == "table" then
+						local key = canonicalDiffName(refs, d)
+						local diffEntry: any = { SkipCountdown = true }
+						for _, name in ipairs(names) do
+							local diffKey = name .. "-" .. key
+							if rawget(entry.Songs, diffKey) == nil then
+								rawset(entry.Songs, diffKey, diffEntry)
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return entry
+end
+
+local function loadCategoryIcon(basePath: string, manifest: any): any
+	local rel = rawget(manifest, "icon")
+	if not isSafeRel(rel) or type(getcustomassetFn) ~= "function" then
+		return nil
+	end
+	local okUri, uri = pcall(getcustomassetFn, joinPath(basePath, rel))
+	if not okUri or type(uri) ~= "string" or uri == "" then
+		return nil
+	end
+	local okContent, content = pcall(function()
+		return Content.fromUri(uri)
+	end)
+	if not okContent then
+		return nil
+	end
+	local isContent = false
+	pcall(function()
+		isContent = typeof(content) == "Content"
+	end)
+	return isContent and content or nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Local-only guards
+-- ---------------------------------------------------------------------------
+
+local guard: any = {
+	installed = false,
+	active = false,
+	orig = nil,
+	wrapper = nil,
+	blocked = 0,
+	samples = {},
+}
+
+local function guardIsGameRemote(self: any): boolean
+	local className: any = nil
+	pcall(function()
+		className = self.ClassName
+	end)
+	return className == "RemoteEvent" or className == "UnreliableRemoteEvent" or className == "RemoteFunction"
+end
+
+local function guardRecord(self: any, method: string)
+	guard.blocked += 1
+	if #guard.samples < 50 then
+		local nm: any = "?"
+		local cn: any = "?"
+		pcall(function()
+			nm = self.Name
+		end)
+		pcall(function()
+			cn = self.ClassName
+		end)
+		table.insert(guard.samples, { name = tostring(nm), class = tostring(cn), method = method })
+	end
+end
+
+local function installGuard(): boolean
+	if guard.installed then
+		return guard.wrapper ~= nil and guard.orig ~= nil
+	end
+	if
+		type(hookmetamethodFn) ~= "function"
+		or type(getnamecallmethodFn) ~= "function"
+		or type(getrawmetatableFn) ~= "function"
+		or type(newcclosureFn) ~= "function"
+	then
+		return false
+	end
+	local origFn: any = nil
+	local luaWrapper = function(self: any, ...)
+		if guard.active and guardIsGameRemote(self) then
+			local method: any = nil
+			pcall(function()
+				method = getnamecallmethodFn()
+			end)
+			if method == "FireServer" or method == "InvokeServer" then
+				guardRecord(self, tostring(method))
+				return nil
+			end
+		end
+		return origFn(self, ...)
+	end
+	local okClosure, wrapped = pcall(newcclosureFn, luaWrapper)
+	if not okClosure or type(wrapped) ~= "function" then
+		return false
+	end
+	local ok, ret = pcall(hookmetamethodFn, game, "__namecall", wrapped)
+	if not ok then
+		return false
+	end
+	origFn = ret
+	guard.orig = ret
+	guard.wrapper = wrapped
+	guard.installed = true
+	-- hookmetamethod must return the original to forward safely; without it
+	-- the pass-through cannot work, so report install failure loudly.
+	if type(origFn) ~= "function" then
+		guard.installError = "hookmetamethod did not return the original __namecall"
+		guard.active = true
+		return false
+	end
+	return true
+end
+
+local function restoreGuard(): boolean
+	if not guard.installed then
+		guard.active = false
+		return true
+	end
+	if
+		type(guard.orig) ~= "function"
+		or type(guard.wrapper) ~= "function"
+		or type(hookmetamethodFn) ~= "function"
+		or type(getrawmetatableFn) ~= "function"
+	then
+		return false
+	end
+	local okMeta, mt = pcall(getrawmetatableFn, game)
+	if not okMeta or type(mt) ~= "table" or rawget(mt, "__namecall") ~= guard.wrapper then
+		return false
+	end
+	guard.active = false
+	local ok = pcall(hookmetamethodFn, game, "__namecall", guard.orig)
+	local okCurrent, current = pcall(function()
+		local restoredMt = getrawmetatableFn(game)
+		return type(restoredMt) == "table" and rawget(restoredMt, "__namecall") or nil
+	end)
+	if ok and okCurrent and current == guard.orig then
+		guard.installed = false
+		guard.orig = nil
+		guard.wrapper = nil
+	else
+		local stillOurs = false
+		pcall(function()
+			local currentMt = getrawmetatableFn(game)
+			stillOurs = type(currentMt) == "table" and rawget(currentMt, "__namecall") == guard.wrapper
+		end)
+		guard.active = stillOurs
+	end
+	return not guard.installed
+end
+
+local firePatch: any = {
+	installed = false,
+	wrapped = nil,
+	orig = nil,
+	networkFunctions = nil,
+	swallowedPick = 0,
+	localPlay = 0,
+	blockedDuringRun = 0,
+	samples = {},
+}
+
+local startLocalPlay: any = nil
+
+local function installFirePatch(refs: any): boolean
+	if firePatch.installed then
+		return true
+	end
+	local nf = refs.networkFunctions
+	if type(nf) ~= "table" then
+		return false
+	end
+	local orig = rawget(nf, "fireServer")
+	if type(orig) ~= "function" then
+		return false
+	end
+	local modName = M._modName
+	local wrapped = function(tag: any, ...)
+		if activeCtx ~= nil then
+			firePatch.blockedDuringRun += 1
+			if #firePatch.samples < 50 then
+				table.insert(firePatch.samples, tostring(tag))
+			end
+			return nil
+		end
+		if tag == "PickSong" then
+			local a1 = select(1, ...)
+			if a1 == modName then
+				firePatch.swallowedPick += 1
+				return nil
+			end
+		end
+		if tag == "Play" then
+			local a1, a2, a3, a4 = select(1, ...), select(2, ...), select(3, ...), select(4, ...)
+			if a1 == modName then
+				firePatch.localPlay += 1
+				task.spawn(function()
+					startLocalPlay(a2, a3, a4)
+				end)
+				return nil
+			end
+		end
+		return orig(tag, ...)
+	end
+	rawset(nf, "fireServer", wrapped)
+	firePatch.installed = true
+	firePatch.wrapped = wrapped
+	firePatch.orig = orig
+	firePatch.networkFunctions = nf
+	return rawget(nf, "fireServer") == wrapped
+end
+
+local function restoreFirePatch(): boolean
+	if not firePatch.installed then
+		return true
+	end
+	local nf = firePatch.networkFunctions
+	if type(nf) ~= "table" then
+		return false
+	end
+	if rawget(nf, "fireServer") == firePatch.wrapped then
+		rawset(nf, "fireServer", firePatch.orig)
+	end
+	local restored = rawget(nf, "fireServer") == firePatch.orig
+	if restored then
+		firePatch.installed = false
+		firePatch.wrapped = nil
+		firePatch.orig = nil
+		firePatch.networkFunctions = nil
+	end
+	return restored
+end
+
+-- ---------------------------------------------------------------------------
+-- Preflight (read-only)
+-- ---------------------------------------------------------------------------
+
+local function preflightImpl(basePath: string, modName: string, allowSongSelect: boolean?): (boolean, any)
+	local rep: any = { ok = false, stage = "preflight", gates = {}, errors = {}, pools = {} }
+	local function gate(name: string, ok: boolean, extra: any): boolean
+		rep.gates[name] = ok and "pass" or ("FAIL:" .. tostring(extra or ""))
+		if not ok then
+			table.insert(rep.errors, name .. (extra ~= nil and (": " .. tostring(extra)) or ""))
+			rep.stage = "aborted-preflight"
+		end
+		return ok
+	end
+
+	gate("place", game.PlaceId == EXPECTED_PLACE_ID, game.PlaceId)
+	local missingApis: { string } = {}
+	local apiChecks: { [string]: any } = {
+		readfile = readfileFn,
+		getcustomasset = getcustomassetFn,
+		hookmetamethod = hookmetamethodFn,
+		getnamecallmethod = getnamecallmethodFn,
+		getrawmetatable = getrawmetatableFn,
+		newcclosure = newcclosureFn,
+		getgc = getgcFn,
+		getsenv = getsenvFn,
+		getthreadidentity = getthreadidentityFn,
+		setthreadidentity = setthreadidentityFn,
+	}
+	for name, fn in pairs(apiChecks) do
+		if type(fn) ~= "function" then
+			table.insert(missingApis, name)
+		end
+	end
+	gate("executor-apis", #missingApis == 0, table.concat(missingApis, ","))
+	gate("not-playing", activeCtx == nil, activeCtx ~= nil and "our play is active; stop it first" or nil)
+	gate(
+		"previous-cleanup",
+		M._reexecCleanup == nil or rawget(M._reexecCleanup, "ok") == true,
+		M._reexecCleanup ~= nil and rawget(M._reexecCleanup, "stage") or nil
+	)
+
+	local refs, resolveErr = resolveLocators()
+	if not gate("locators", refs ~= nil, resolveErr) then
+		rep.ok = false
+		return false, rep
+	end
+
+	local env = refs.env
+	local globalsRef = refs.globals
+	local state = refs.state
+	local modules = refs.modules
+	gate("env-loadSong", type(rawget(env, "loadSong")) == "function")
+	gate("env-parseChart", type(rawget(env, "parseChart")) == "function")
+	gate("env-abruptGameEnd", type(rawget(env, "abruptGameEnd")) == "function")
+	gate("env-enterLoadingState", type(rawget(env, "enterLoadingState")) == "function")
+	gate("env-leaveLoadingState", type(rawget(env, "leaveLoadingState")) == "function")
+	local endSongFn = rawget(globalsRef, "endSong") or rawget(env, "endSong")
+	gate("endSong-available", type(endSongFn) == "function")
+
+	local selector = refs.selector
+	gate("selector-mainSS", type(selector) == "table")
+	if type(selector) == "table" then
+		gate("selector-addCategory", type(selector.addCategory) == "function")
+		gate("selector-addDifficulty", type(selector.addDifficulty) == "function")
+	end
+	local nf = refs.networkFunctions
+	local listeners = type(nf) == "table" and rawget(nf, "remoteListen") or nil
+	gate("start-listener", type(listeners) == "table" and type(rawget(listeners, "Start")) == "function")
+
+	gate("idle-loadedSong", rawget(state, "loadedSong") == false, rawget(state, "loadedSong"))
+	gate("idle-inSong", rawget(state, "inSong") == false, rawget(state, "inSong"))
+	local inSongSelect = rawget(state, "inSongSelect")
+	local songSelectAllowed = inSongSelect == false or (allowSongSelect == true and inSongSelect == true)
+	gate("idle-inSongSelect", songSelectAllowed, inSongSelect)
+	rep.state = {
+		inSong = rawget(state, "inSong"),
+		loadedSong = rawget(state, "loadedSong"),
+		inSongSelect = rawget(state, "inSongSelect"),
+	}
+	gate(
+		"stageRemote-nil",
+		type(nf) == "table" and rawget(nf, "stageRemote") == nil,
+		type(nf) == "table" and tostring(rawget(nf, "stageRemote")) or "no NetworkFunctions"
+	)
+
+	local poolsOk = true
+	for _, name in ipairs({ "Notes", "UnspawnedNotes", "Strums", "Strumlines" }) do
+		local pool = rawget(globalsRef, name)
+		local n = countKeys(pool)
+		rep.pools[name] = n
+		if type(pool) ~= "table" or n ~= 0 then
+			poolsOk = false
+		end
+	end
+	gate("pools-empty", poolsOk, "see pools")
+
+	local songPlayer = rawget(globalsRef, "songPlayer")
+	if type(songPlayer) == "table" then
+		local paused = rawget(songPlayer, "paused")
+		local pathCount = countKeys(rawget(songPlayer, "paths"))
+		local audioCount = countKeys(rawget(songPlayer, "audios"))
+		rep.songPlayer = { paused = paused, paths = pathCount, audios = audioCount }
+		gate(
+			"songPlayer-idle",
+			paused == true and pathCount == 0 and audioCount == 0,
+			"paused=" .. tostring(paused) .. ",paths=" .. tostring(pathCount) .. ",audios=" .. tostring(audioCount)
+		)
+	else
+		gate("songPlayer-idle", false, "globals.songPlayer missing")
+	end
+
+	local dm, dataTable = refs.dataManager, refs.dataTable
+	gate("dataManager", type(dm) == "table" and type(dataTable) == "table")
+	if type(dataTable) == "table" then
+		local keysOk = type(rawget(dataTable, "FakeOpponentInput")) == "boolean"
+			and type(rawget(dataTable, "AutomaticBotplay")) == "boolean"
+			and type(rawget(dataTable, "MedalAutoclip")) == "boolean"
+			and type(rawget(dataTable, "DisableOpponentStrums")) == "boolean"
+			and type(rawget(dataTable, "SVChanges")) == "boolean"
+		gate("settings-keys", keysOk)
+	end
+
+	local songIds = refs.songIds
+	local slot = type(songIds) == "table" and rawget(songIds, modName) or nil
+	local slotOk = slot == nil or (type(slot) == "table" and rawget(slot, "__pfnOwned") == true)
+	gate("registry-slot-free", slotOk, slot ~= nil and "foreign entry present" or nil)
+
+	local catOk = true
+	if type(selector) == "table" then
+		local categories = rawget(selector, "categories")
+		if type(categories) == "table" then
+			for _, cat in ipairs(categories) do
+				if type(cat) == "table" and rawget(cat, "name") == modName then
+					local installed = M._installed
+					if installed == nil or installed.category ~= cat then
+						catOk = false
+					end
+				end
+			end
+		end
+	end
+	gate("category-slot-free", catOk, "foreign category present")
+
+	local manifest, manifestErr = loadManifest(basePath)
+	gate("manifest", manifest ~= nil, manifestErr)
+	if manifest ~= nil then
+		rep.songCount = #rawget(manifest, "songs")
+	end
+
+	rep.ok = #rep.errors == 0
+	if rep.ok then
+		rep.stage = "ready"
+	end
+	return rep.ok, rep
+end
+
+-- ---------------------------------------------------------------------------
+-- Timeline: imported events + opponent-hit health approximation
+-- ---------------------------------------------------------------------------
+
+local function extractTimeline(decoded: any): (any, any)
+	local items: any = {}
+	local seq = 0
+	local info: any = { opponentNotes = 0, playerNotes = 0, invalidLanes = 0, events = 0 }
+	local pfnEvents = rawget(decoded, "pfnEvents")
+	if type(pfnEvents) == "table" then
+		for _, ev in ipairs(pfnEvents) do
+			if type(ev) == "table" then
+				seq += 1
+				info.events += 1
+				table.insert(items, {
+					time = tonumber(rawget(ev, "time")) or 0,
+					seq = seq,
+					kind = "event",
+					name = tostring(rawget(ev, "name") or ""),
+					params = rawget(ev, "params") or {},
+				})
+			end
+		end
+	end
+	local song = rawget(decoded, "song")
+	local sections = type(song) == "table" and rawget(song, "notes") or nil
+	if type(sections) == "table" then
+		for _, section in ipairs(sections) do
+			if type(section) == "table" then
+				local mustHit = rawget(section, "mustHitSection") == true
+				local rows = rawget(section, "sectionNotes")
+				if type(rows) == "table" then
+					for _, row in ipairs(rows) do
+						if type(row) == "table" then
+							local t = tonumber(row[1])
+							local lane = tonumber(row[2])
+							if t ~= nil and lane ~= nil then
+								local isOpponent = (not mustHit and lane >= 0 and lane <= 3)
+									or (mustHit and lane >= 4 and lane <= 7)
+								local isPlayer = (not mustHit and lane >= 4 and lane <= 7)
+									or (mustHit and lane >= 0 and lane <= 3)
+								if isOpponent then
+									seq += 1
+									info.opponentNotes += 1
+									table.insert(items, { time = t, seq = seq, kind = "oppHit" })
+								elseif isPlayer then
+									info.playerNotes += 1
+								else
+									info.invalidLanes += 1
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	table.sort(items, function(a: any, b: any): boolean
+		if a.time ~= b.time then
+			return a.time < b.time
+		end
+		return a.seq < b.seq
+	end)
+	return items, info
+end
+
+local function opponentIsSans(song: any, diffEntry: any): boolean
+	local function isSans(v: any): boolean
+		return type(v) == "string" and string.lower(v) == "sans"
+	end
+	if isSans(rawget(diffEntry, "icon")) or isSans(rawget(song, "icon")) then
+		return true
+	end
+	local chars = rawget(diffEntry, "sourceChars")
+	if type(chars) == "table" then
+		for _, side in ipairs(chars) do
+			if type(side) == "table" and rawget(side, "side") == "L" then
+				local list = rawget(side, "characters")
+				if type(list) == "table" and isSans(list[1]) then
+					return true
+				end
+			end
+		end
+	end
+	local lines = rawget(diffEntry, "sourceStrumLines")
+	if type(lines) == "table" and type(lines[1]) == "table" then
+		local list = rawget(lines[1], "characters")
+		if type(list) == "table" and isSans(list[1]) then
+			return true
+		end
+	end
+	return false
+end
+
+local function nowMs(ctx: any): number
+	local refs = ctx.refs
+	local conductor = rawget(refs.modules, "Conductor")
+	if type(conductor) == "table" then
+		local v = rawget(conductor, "SongPosition")
+		if type(v) == "number" then
+			return v
+		end
+	end
+	local sp = rawget(refs.globals, "songPlayer")
+	if type(sp) == "table" then
+		local v = rawget(sp, "timePosition")
+		if type(v) == "number" then
+			return v * 1000
+		end
+	end
+	local gte = rawget(refs.globals, "getTimeElapsed")
+	if type(gte) == "function" then
+		local ok, v = pcall(gte)
+		if ok and type(v) == "number" then
+			return v * 1000
+		end
+	end
+	return -1
+end
+
+local function triggerImportedEvent(ctx: any, mappedName: string, params: any): boolean
+	local globalsRef = ctx.refs.globals
+	local trigger = rawget(globalsRef, "triggerEvent")
+	if type(trigger) ~= "function" then
+		local em = rawget(globalsRef, "EventManager")
+		if type(em) == "table" then
+			trigger = rawget(em, "callEvent")
+		end
+	end
+	if type(trigger) ~= "function" then
+		return false
+	end
+	local ok = pcall(trigger, mappedName, params)
+	return ok
+end
+
+local function dispatchTimelineItem(ctx: any, item: any)
+	local counts = ctx.counts
+	if item.kind == "oppHit" then
+		if ctx.opponentSans then
+			counts.oppHitSkippedSans += 1
+			return
+		end
+		local globalsRef = ctx.refs.globals
+		local statsFn = rawget(globalsRef, "getHealthStats")
+		local okStats, stats = false, nil
+		if type(statsFn) == "function" then
+			okStats, stats = pcall(statsFn)
+		end
+		local health = type(stats) == "table" and rawget(stats, "currentHealth") or nil
+		if type(health) ~= "number" or health <= HEALTH_FLOOR then
+			counts.oppHitSkippedFloor += 1
+			return
+		end
+		local setHealthFn = rawget(globalsRef, "setHealth")
+		if type(setHealthFn) == "function" then
+			local ok = pcall(setHealthFn, health - HEALTH_DRAIN)
+			if ok then
+				counts.oppHitApplied += 1
+			else
+				counts.oppHitFailed += 1
+			end
+		else
+			local removeFn = rawget(globalsRef, "removeHealth")
+			if type(removeFn) == "function" then
+				local ok = pcall(removeFn, HEALTH_DRAIN)
+				if ok then
+					counts.oppHitApplied += 1
+				else
+					counts.oppHitFailed += 1
+				end
+			else
+				counts.oppHitFailed += 1
+			end
+		end
+		return
+	end
+
+	local name = item.name
+	local params = item.params
+	if name == "BPM Change" then
+		-- Native: the converter already emitted top-level bpmChanges, which
+		-- the engine maps in parseChart. Do not dispatch a second time.
+		counts.bpmNativeSkipped += 1
+		return
+	end
+	if name == "Camera Movement" then
+		local target = type(params) == "table" and tonumber(params[1]) or nil
+		local camFn = rawget(ctx.refs.globals, "doCamEvent")
+		if type(camFn) ~= "function" or target == nil then
+			counts.unsupportedEvents += 1
+			return
+		end
+		local ok = pcall(camFn, { Target = target, Position = Vector2.zero })
+		local setTargetFn = rawget(ctx.refs.globals, "setTarget")
+		if type(setTargetFn) == "function" then
+			pcall(setTargetFn, target)
+		end
+		if ok then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Camera Modulo Change" then
+		if triggerImportedEvent(ctx, "Codename Camera Bop", params) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Play Animation" then
+		if triggerImportedEvent(ctx, "Codename Play Animation", params) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "Scroll Speed Change" then
+		-- Afternight's Codename handler is gated by Settings.SVChanges. The
+		-- imported chart carries only a neutral SV anchor, so enabling the
+		-- setting for its temporary gameplay clone is safe.
+		if triggerImportedEvent(ctx, "Codename Scroll Speed Change", params) then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+		end
+		return
+	end
+	if name == "HScript Call" then
+		-- Whitelist only; input is never evaluated. These two calls have no
+		-- Afternight stage port without imported stage assets, so they are
+		-- counted no-ops (documented partial support for firebrand).
+		local callName = type(params) == "table" and params[1] or nil
+		local callArg = type(params) == "table" and params[2] or nil
+		local whitelisted = (
+			callName == "beatSwitch"
+			and type(callArg) == "string"
+			and table.find({ "0", "1", "2", "3", "4" }, callArg) ~= nil
+		) or (callName == "tankShoot" and callArg == "")
+		if whitelisted then
+			counts.whitelistedNoop += 1
+			if #counts.whitelistedSamples < 10 then
+				table.insert(counts.whitelistedSamples, tostring(callName) .. "(" .. tostring(callArg) .. ")")
+			end
+		else
+			counts.unsupportedEvents += 1
+			counts.unsupportedNames[tostring(callName)] = true
+		end
+		return
+	end
+	counts.unsupportedEvents += 1
+	counts.unsupportedNames[tostring(name)] = true
+end
+
+local function schedulerLoop(ctx: any)
+	local idx = 1
+	local timeline = ctx.timeline
+	while ctx.alive and activeCtx == ctx and (ctx.phase == "playing" or ctx.phase == "finishing") do
+		local now = nowMs(ctx)
+		if now >= 0 then
+			while idx <= #timeline and timeline[idx].time <= now do
+				dispatchTimelineItem(ctx, timeline[idx])
+				idx += 1
+			end
+		end
+		task.wait(0.05)
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Teardown / stop
+-- ---------------------------------------------------------------------------
+
+local function restoreTempSettings(ctx: any): boolean
+	if not ctx.settingsApplied or ctx.settingsRestored then
+		return true
+	end
+	local dataTable = ctx.dataTable
+	local saved = ctx.savedSettings
+	if type(dataTable) ~= "table" or type(saved) ~= "table" then
+		return false
+	end
+	rawset(dataTable, "FakeOpponentInput", saved.FakeOpponentInput)
+	rawset(dataTable, "DisableOpponentStrums", saved.DisableOpponentStrums)
+	rawset(dataTable, "MedalAutoclip", saved.MedalAutoclip)
+	rawset(dataTable, "AutomaticBotplay", saved.AutomaticBotplay)
+	rawset(dataTable, "SVChanges", saved.SVChanges)
+	ctx.settingsRestored = true
+	return rawget(dataTable, "FakeOpponentInput") == saved.FakeOpponentInput
+		and rawget(dataTable, "DisableOpponentStrums") == saved.DisableOpponentStrums
+		and rawget(dataTable, "MedalAutoclip") == saved.MedalAutoclip
+		and rawget(dataTable, "AutomaticBotplay") == saved.AutomaticBotplay
+		and rawget(dataTable, "SVChanges") == saved.SVChanges
+end
+
+local function doTeardown(ctx: any): any
+	local report: any = ctx.teardownReport
+	local function step(stepName: string, fn: any): boolean
+		if ctx.cleanupDone[stepName] then
+			report[stepName] = "ok (already completed)"
+			return true
+		end
+		local ok, err = pcall(fn)
+		if ok then
+			ctx.cleanupDone[stepName] = true
+			report[stepName] = "ok"
+		else
+			report[stepName] = "FAIL: " .. tostring(err)
+		end
+		return ok
+	end
+
+	step("scheduler-off", function()
+		ctx.alive = false
+	end)
+	step("abruptGameEnd", function()
+		if ctx.loadAttempted and not ctx.endedNaturally then
+			local fn = rawget(ctx.refs.env, "abruptGameEnd")
+			if type(fn) ~= "function" then
+				error("abruptGameEnd unavailable during cleanup")
+			end
+			local ok, err = atGameIdentity(function()
+				return fn()
+			end)
+			if not ok then
+				error(err)
+			end
+		end
+	end)
+	step("leaveLoadingState", function()
+		if ctx.loadingTouched then
+			local fn = rawget(ctx.refs.env, "leaveLoadingState")
+			if type(fn) ~= "function" then
+				error("leaveLoadingState unavailable during cleanup")
+			end
+			local ok, err = atGameIdentity(function()
+				return fn()
+			end)
+			if not ok then
+				error(err)
+			end
+		end
+	end)
+	step("wait-clearup-unload", function()
+		if ctx.loadAttempted then
+			local state = ctx.refs.state
+			local deadline = os.clock() + 5
+			while
+				(rawget(state, "inSong") ~= false or rawget(state, "loadedSong") ~= false) and os.clock() < deadline
+			do
+				task.wait(0.1)
+			end
+			if rawget(state, "inSong") ~= false or rawget(state, "loadedSong") ~= false then
+				error("idle flags still true after clearUp")
+			end
+			-- clearUp schedules the audio unload ~1s later; wait it out
+			-- before the run is considered replayable.
+			task.wait(1.15)
+		end
+	end)
+	step("hud-settings", function()
+		if ctx.hudSettingsPatched then
+			local hudApi = ctx.hudApi
+			if type(hudApi) ~= "table" then
+				error("HUD API unavailable while restoring settings")
+			end
+			rawset(hudApi, "Settings", ctx.prevHudSettings)
+			if rawget(hudApi, "Settings") ~= ctx.prevHudSettings then
+				error("HUD API settings were not restored")
+			end
+			ctx.hudSettingsPatched = false
+		end
+	end)
+	step("settings", function()
+		if not restoreTempSettings(ctx) then
+			error("temporary settings were not restored")
+		end
+	end)
+	step("stageRemote", function()
+		local nf = ctx.refs.networkFunctions
+		if type(nf) ~= "table" then
+			error("NetworkFunctions unavailable during cleanup")
+		end
+		rawset(nf, "stageRemote", ctx.prevStageRemote)
+		if rawget(nf, "stageRemote") ~= ctx.prevStageRemote then
+			error("stageRemote was not restored")
+		end
+	end)
+	step("require", function()
+		if ctx.reqPatched then
+			local env = ctx.refs.env
+			if rawget(env, "require") == ctx.requireWrapper then
+				rawset(env, "require", ctx.prevRequire)
+			end
+			ctx.reqPatched = false
+		end
+	end)
+	step("registry-audio", function()
+		local installed = M._installed
+		if type(installed) == "table" and type(installed.entry) == "table" then
+			local songs = rawget(installed.entry, "Songs")
+			local entry = type(songs) == "table" and rawget(songs, ctx.registryKey) or nil
+			if type(entry) == "table" then
+				rawset(entry, "Audio", ctx.prevAudio)
+			end
+		end
+	end)
+	step("holder", function()
+		local holder = ctx.holder
+		if holder ~= nil then
+			holder:Destroy()
+		end
+		local chartMod = ctx.chartMod
+		if chartMod ~= nil then
+			pcall(function()
+				chartMod:Destroy()
+			end)
+		end
+	end)
+	-- Guard comes off last: it stays active for the whole teardown above.
+	step("namecall-guard", function()
+		if guard.installed and not restoreGuard() then
+			error("namecall guard restore failed")
+		end
+	end)
+
+	local allOk = true
+	for _, status in pairs(report) do
+		if type(status) == "string" and string.sub(status, 1, 5) == "FAIL:" then
+			allOk = false
+		end
+	end
+	report.ok = allOk
+	report.blockedNamecalls = guard.samples
+	report.blockedNamecallCount = guard.blocked
+	return report
+end
+
+function M.stop()
+	local rep: any = { stage = "stop", ok = false }
+	if activeCtx == nil then
+		rep.stage = "idle"
+		rep.ok = true
+		M.lastReport = rep
+		return rep
+	end
+	local ctx = activeCtx
+	if ctx.phase == "preparing" or ctx.phase == "finishing" then
+		rep.stage = "busy"
+		rep.err = "Wait for startup/finish to return, then retry stop()"
+		M.lastReport = rep
+		return rep
+	end
+	ctx.phase = "cleaning"
+	local cleanup = doTeardown(ctx)
+	rep.cleanup = cleanup
+	rep.ok = cleanup.ok == true
+	rep.counts = ctx.counts
+	if rep.ok then
+		activeCtx = nil
+		M.playing = false
+		rep.stage = "stopped"
+	else
+		rep.stage = "cleanup-incomplete"
+		rep.err = "one or more cleanup steps failed; stop() may be retried"
+	end
+	M.lastReport = rep
+	return rep
+end
+
+local function watcherLoop(ctx: any)
+	while ctx.alive and activeCtx == ctx and ctx.phase == "playing" do
+		task.wait(0.5)
+		if not ctx.alive or activeCtx ~= ctx or ctx.phase ~= "playing" then
+			break
+		end
+		local sp = rawget(ctx.refs.globals, "songPlayer")
+		if type(sp) ~= "table" then
+			continue
+		end
+		local tl = rawget(sp, "timeLength")
+		local tp = rawget(sp, "timePosition")
+		local paused = rawget(sp, "paused")
+		if type(tl) == "number" and tl > 0 and type(tp) == "number" and paused == false and (tl - tp) <= 0.25 then
+			ctx.phase = "finishing"
+			local endFn = rawget(ctx.refs.globals, "endSong") or rawget(ctx.refs.env, "endSong")
+			local ok = false
+			local err: any = "endSong unavailable"
+			if type(endFn) == "function" then
+				ok, err = atGameIdentity(function()
+					return endFn(true)
+				end)
+			end
+			ctx.rep.finish_ok = ok
+			if not ok then
+				ctx.rep.finish_err = tostring(err)
+			end
+			ctx.endedNaturally = ok
+			ctx.phase = "ended"
+			ctx.alive = false
+			-- Keep both network guards active while the results screen is open.
+			-- The user calls stop() after dismissing or reviewing local results;
+			-- teardown then waits out clearUp's delayed audio unload.
+			ctx.rep.stage = ok and "ended-results" or "end-failed-stop-required"
+			M.lastReport = ctx.rep
+			break
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Audio: local files only, via getcustomasset + Content.fromUri
+-- ---------------------------------------------------------------------------
+
+local function buildAudioInfo(basePath: string, song: any, diffEntry: any): (any, string?)
+	local audioList = rawget(diffEntry, "audio")
+	if type(audioList) ~= "table" or #audioList == 0 then
+		audioList = rawget(song, "audio")
+	end
+	if type(audioList) ~= "table" or #audioList == 0 then
+		return nil, "no audio entries in manifest for this song/difficulty"
+	end
+	local inst: any = nil
+	local voices: any = nil
+	local voicesBF: any = nil
+	local voicesOpp: any = nil
+	for _, a in ipairs(audioList) do
+		if type(a) == "table" then
+			local name = tostring(rawget(a, "name") or "")
+			local role = tostring(rawget(a, "role") or "")
+			if role == "instrumental" or name == "Inst" then
+				inst = a
+			elseif role == "player-vocals" or name == "Voices-bf" or name == "VoicesBF" then
+				voicesBF = a
+			elseif role == "opponent-vocals" or (string.sub(name, 1, 7) == "Voices-" and name ~= "Voices") then
+				voicesOpp = a
+			elseif role == "vocals" or name == "Voices" then
+				voices = a
+			end
+		end
+	end
+	if inst == nil then
+		return nil, "no instrumental audio entry"
+	end
+	local function toContent(entry: any): (any, string?)
+		local rel = rawget(entry, "path")
+		if not isSafeRel(rel) then
+			return nil, "unsafe audio path: " .. tostring(rel)
+		end
+		if type(getcustomassetFn) ~= "function" then
+			return nil, "getcustomasset unavailable"
+		end
+		local okUri, uri = pcall(getcustomassetFn, joinPath(basePath, rel))
+		if not okUri or type(uri) ~= "string" or uri == "" then
+			return nil, "getcustomasset failed for " .. tostring(rel) .. ": " .. tostring(uri)
+		end
+		local okContent, content = pcall(function()
+			return Content.fromUri(uri)
+		end)
+		if not okContent then
+			return nil, "Content.fromUri failed for " .. tostring(rel) .. ": " .. tostring(content)
+		end
+		local isContent = false
+		pcall(function()
+			isContent = typeof(content) == "Content"
+		end)
+		if not isContent then
+			return nil, "not a Content value for " .. tostring(rel)
+		end
+		return content, nil
+	end
+
+	local instContent, err = toContent(inst)
+	if instContent == nil then
+		return nil, err
+	end
+	if voicesBF ~= nil and voicesOpp ~= nil then
+		local bfContent, errBF = toContent(voicesBF)
+		if bfContent == nil then
+			return nil, errBF
+		end
+		local oppContent, errOpp = toContent(voicesOpp)
+		if oppContent == nil then
+			return nil, errOpp
+		end
+		return {
+			Instrumental = instContent,
+			VoicesBF = bfContent,
+			VoicesOpp = oppContent,
+			SoundNames = { "Instrumental", "VoicesBF", "VoicesOpp" },
+			MainSound = "Instrumental",
+			Volume = 1,
+		},
+			nil
+	end
+	if voices ~= nil then
+		local voicesContent, errV = toContent(voices)
+		if voicesContent == nil then
+			return nil, errV
+		end
+		return { Instrumental = instContent, Voices = voicesContent, Volume = 1 }, nil
+	end
+	if voicesBF ~= nil or voicesOpp ~= nil then
+		local only = voicesBF or voicesOpp
+		local onlyContent, errOnly = toContent(only)
+		if onlyContent == nil then
+			return nil, errOnly
+		end
+		return { Instrumental = instContent, Voices = onlyContent, Volume = 1 }, nil
+	end
+	return { Instrumental = instContent, Volume = 1 }, nil
+end
+
+local function instancePosition(inst: any): Vector3?
+	local ok, res = pcall(function()
+		if inst:IsA("BasePart") then
+			return inst.Position
+		end
+		if inst:IsA("Model") then
+			return inst:GetPivot().Position
+		end
+		local part = inst:FindFirstChildWhichIsA("BasePart", true)
+		return part and part.Position or nil
+	end)
+	if ok and typeof(res) == "Vector3" then
+		return res
+	end
+	return nil
+end
+
+-- Afternight's loadSong expects a real stage context: the stage argument
+-- drives Singleplayer detection, stageRemote, cameras and bot creation.
+-- The supported entry flow is therefore: the player walks to a solo
+-- Speaker, chooses BF (R) or Dad (L) themselves, Afternight opens its
+-- native solo selector, and only then do we capture that Speaker stage.
+-- This deliberately rejects arbitrary-place plays from the lobby.
+local function findSoloStageContext(refs: any): (any, string?, any)
+	local selector = refs.selector
+	local selectorSolo = type(selector) == "table" and rawget(selector, "isSingleplayer") == true
+	local selectorSide = type(selector) == "table" and rawget(selector, "curSide") or nil
+	local inSongSelect = rawget(refs.state, "inSongSelect") == true
+	local info: any = {
+		selectorSolo = selectorSolo,
+		selectorSide = selectorSide,
+		inSongSelect = inSongSelect,
+		candidates = {},
+	}
+	local playersService = game:GetService("Players")
+	local localPlayer = playersService.LocalPlayer
+	if localPlayer == nil then
+		return nil, "LocalPlayer unavailable", info
+	end
+	local character = localPlayer.Character
+	local hrp = nil
+	if character ~= nil then
+		hrp = character:FindFirstChild("HumanoidRootPart") or character:FindFirstChildOfClass("BasePart")
+	end
+	if hrp == nil then
+		return nil, "LocalPlayer character/HumanoidRootPart unavailable", info
+	end
+	local desiredSide: string? = nil
+	if selectorSolo and (selectorSide == "L" or selectorSide == "R") then
+		desiredSide = selectorSide
+	end
+	local stages = game:GetService("Workspace"):FindFirstChild("Stages")
+	if stages == nil then
+		return nil, "Workspace.Stages unavailable", info
+	end
+	local candidates: { any } = {}
+	for stageIndex, stage in ipairs(stages:GetChildren()) do
+		if stage.Name == "Speaker" then
+			local spots = stage:FindFirstChild("Spots")
+			if spots ~= nil then
+				local singleAttr = stage:GetAttribute("Singleplayer") == true
+				for _, spot in ipairs(spots:GetChildren()) do
+					local spotSide: string? = nil
+					if spot.Name == "BF" then
+						spotSide = "R"
+					elseif spot.Name == "Dad" then
+						spotSide = "L"
+					end
+					if spotSide ~= nil and (desiredSide == nil or spotSide == desiredSide) then
+						local p = instancePosition(spot)
+						if p ~= nil then
+							table.insert(candidates, {
+								stage = stage,
+								stageIndex = stageIndex,
+								spot = spot.Name,
+								side = spotSide,
+								dist = (p - hrp.Position).Magnitude,
+								singleplayerAttr = singleAttr,
+							})
+						end
+					end
+				end
+			end
+		end
+	end
+	table.sort(candidates, function(a: any, b: any): boolean
+		return a.dist < b.dist
+	end)
+	for i, c in ipairs(candidates) do
+		if i > 5 then
+			break
+		end
+		table.insert(
+			info.candidates,
+			string.format("#%d %s dist=%.1f single=%s", c.stageIndex, c.spot, c.dist, tostring(c.singleplayerAttr))
+		)
+	end
+	local best = candidates[1]
+	if best == nil then
+		return nil, "no BF/Dad Speaker spot found for side " .. tostring(desiredSide or "any"), info
+	end
+	local serverSolo = selectorSolo and inSongSelect
+	if best.dist > SOLO_SPOT_MAX_DIST then
+		return nil,
+			string.format(
+				"player is not on a solo Speaker %s spot (nearest dist %.1f > %.1f); enter a solo Speaker spot first",
+				best.spot,
+				best.dist,
+				SOLO_SPOT_MAX_DIST
+			),
+			info
+	end
+	if not serverSolo and best.singleplayerAttr ~= true then
+		return nil,
+			"no server-verified solo context (selector.isSingleplayer/inSongSelect or stage Singleplayer attribute); enter a solo Speaker spot and wait for Afternight's selector",
+			info
+	end
+	best.selectorSolo = serverSolo
+	best.desiredSide = desiredSide
+	return best, nil, info
+end
+
+local function buildChartSource(chartJson: string): string
+	-- A single %q literal for a whole chart can fail to load as a
+	-- ModuleScript once it gets large (observed at ~84k chars). Emit the
+	-- JSON as a concatenation of small literals instead; each piece is
+	-- independently %q-encoded, so concatenation round-trips exactly.
+	local parts: { string } = {}
+	local chunkSize = 12000
+	local i = 1
+	local n = #chartJson
+	while i <= n do
+		local j = math.min(i + chunkSize - 1, n)
+		while j < n do
+			local b = string.byte(chartJson, j + 1)
+			if b ~= nil and b >= 128 and b < 192 then
+				j += 1
+			else
+				break
+			end
+		end
+		table.insert(parts, string.format("%q", string.sub(chartJson, i, j)))
+		i = j + 1
+	end
+	return "return " .. table.concat(parts, " .. ")
+end
+
+local function hideSongSelectorForPlay(ctx: any): (boolean, string?)
+	local state = ctx.refs.state
+	local inSongSelect = rawget(state, "inSongSelect")
+	if inSongSelect == false then
+		return true, nil
+	end
+	if inSongSelect ~= true then
+		return false, "song-selector state is unknown"
+	end
+	local listeners = rawget(ctx.refs.networkFunctions, "remoteListen")
+	local hideHandler = type(listeners) == "table" and rawget(listeners, "SetSongSelector") or nil
+	if type(hideHandler) ~= "function" then
+		return false, "NetworkFunctions.remoteListen.SetSongSelector unavailable"
+	end
+
+	-- Hiding Afternight's native selector normally flushes local Favorites and
+	-- Recents through DataManager. Do not let this imported play create those
+	-- writes; the remote guard is also active around the handler.
+	local dm = ctx.refs.dataManager
+	local originalSetData = type(dm) == "table" and rawget(dm, "SetData") or nil
+	local setDataWrapper: any = nil
+	if type(originalSetData) == "function" then
+		setDataWrapper = function(self: any, key: any, ...)
+			if key == "Favorites" or key == "Recents" then
+				ctx.counts.menuPersistenceWritesBlocked += 1
+				return nil
+			end
+			return originalSetData(self, key, ...)
+		end
+		local okPatch = pcall(function()
+			rawset(dm, "SetData", setDataWrapper)
+		end)
+		if not okPatch or rawget(dm, "SetData") ~= setDataWrapper then
+			return false, "could not temporarily suppress selector Favorites/Recents writes"
+		end
+	end
+
+	local selector = ctx.refs.selector
+	local okHide, hideErr = atGameIdentity(function()
+		return hideHandler(
+			false,
+			selector.isSingleplayer,
+			nil,
+			selector.curSide,
+			selector.showCopyright,
+			selector.players
+		)
+	end)
+	local dataRestoreOk = true
+	if setDataWrapper ~= nil and rawget(dm, "SetData") == setDataWrapper then
+		dataRestoreOk = pcall(function()
+			rawset(dm, "SetData", originalSetData)
+		end) and rawget(dm, "SetData") == originalSetData
+	end
+	if not dataRestoreOk then
+		return false, "DataManager.SetData could not be restored after hiding selector"
+	end
+	if not okHide then
+		return false, tostring(hideErr)
+	end
+	if rawget(state, "inSongSelect") ~= false then
+		return false, "SetSongSelector(false) did not clear inSongSelect"
+	end
+	ctx.selectorHidden = true
+	return true, nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Play
+-- ---------------------------------------------------------------------------
+
+startLocalPlay = function(songQuery: any, diffQuery: any, rateArg: any)
+	local rep: any = { stage = "init", ok = false, gates = {} }
+	if activeCtx ~= nil then
+		rep.stage = "already-playing"
+		rep.err = "a local song is already loading/playing; call stop() first"
+		M.lastReport = rep
+		return rep
+	end
+	local basePath = M._basePath
+	local modName = M._modName
+
+	local okPf, pf = preflightImpl(basePath, modName, true)
+	for k, v in pairs(pf.gates) do
+		rep.gates[k] = v
+	end
+	rep.pools_before = pf.pools
+	if not okPf then
+		rep.stage = pf.stage
+		rep.errors = pf.errors
+		M.lastReport = rep
+		return rep
+	end
+
+	if M._installed == nil then
+		local instRep = M.install()
+		rep.install = instRep
+		if not instRep.ok then
+			rep.stage = "install-failed"
+			rep.err = "auto-install before play failed; see install report"
+			M.lastReport = rep
+			return rep
+		end
+		-- Preflight ran before auto-install created the registry/category;
+		-- re-check idle gates cheaply by re-running preflight.
+		local okPf2, pf2 = preflightImpl(basePath, modName, true)
+		if not okPf2 then
+			rep.stage = pf2.stage
+			rep.errors = pf2.errors
+			M.lastReport = rep
+			return rep
+		end
+	end
+
+	local refs = M._refs
+	local manifest, manifestErr = loadManifest(basePath)
+	if manifest == nil then
+		rep.stage = "manifest-failed"
+		rep.err = manifestErr
+		M.lastReport = rep
+		return rep
+	end
+	local song, songKey = findSong(manifest, songQuery)
+	if song == nil then
+		rep.stage = "song-not-found"
+		rep.err = "no manifest song matching: " .. tostring(songQuery)
+		M.lastReport = rep
+		return rep
+	end
+	local diffEntry = findDifficultyEntry(song, diffQuery)
+	if diffEntry == nil then
+		rep.stage = "difficulty-not-found"
+		rep.err = "no difficulty matching: " .. tostring(diffQuery)
+		M.lastReport = rep
+		return rep
+	end
+	local diffKey = canonicalDiffName(refs, diffEntry)
+	local rate = 1
+	if type(rateArg) == "number" and rateArg >= 0.5 and rateArg <= 2 then
+		rate = rateArg
+	end
+	rep.songId = songKey
+	rep.songName = tostring(rawget(song, "title") or songKey)
+	rep.difficulty = diffKey
+	rep.rate = rate
+
+	-- Require a real solo Speaker context. This is the supported match
+	-- start path: the player entered the spot themselves and Afternight
+	-- opened its solo selector (or marked the stage Singleplayer).
+	local soloStage, soloErr, soloInfo = findSoloStageContext(refs)
+	rep.soloStageInfo = soloInfo
+	if soloStage == nil then
+		rep.stage = "no-solo-stage"
+		rep.err = soloErr
+		M.lastReport = rep
+		return rep
+	end
+	rep.soloStage = {
+		stageIndex = soloStage.stageIndex,
+		spot = soloStage.spot,
+		side = soloStage.side,
+		dist = soloStage.dist,
+		singleplayerAttr = soloStage.singleplayerAttr,
+		selectorSolo = soloStage.selectorSolo,
+	}
+
+	-- Chart file: validate before mutating any game state.
+	local chartRel = rawget(diffEntry, "chart")
+	if not isSafeRel(chartRel) then
+		rep.stage = "chart-path-invalid"
+		rep.err = "unsafe chart path: " .. tostring(chartRel)
+		M.lastReport = rep
+		return rep
+	end
+	local okChartRead, chartJson = readWorkspaceText(joinPath(basePath, chartRel))
+	if not okChartRead then
+		rep.stage = "chart-read-failed"
+		rep.err = chartJson
+		M.lastReport = rep
+		return rep
+	end
+	local okDec, decoded = decodeJson(chartJson)
+	local decodedSong = okDec and type(decoded) == "table" and rawget(decoded, "song") or nil
+	if not okDec or type(decodedSong) ~= "table" or type(rawget(decodedSong, "notes")) ~= "table" then
+		rep.stage = "chart-invalid"
+		rep.err = "chart must be a marker-free wrapper with song.notes"
+		M.lastReport = rep
+		return rep
+	end
+	if rawget(decoded, "codenameChart") == true or rawget(decodedSong, "codenameChart") == true then
+		rep.stage = "chart-invalid"
+		rep.err = "codenameChart marker present; imported charts must be marker-free"
+		M.lastReport = rep
+		return rep
+	end
+	local chartSource = buildChartSource(chartJson)
+	if #chartSource >= MAX_SOURCE_CHARS then
+		rep.stage = "chart-source-too-large"
+		rep.err = "escaped chart Source is "
+			.. tostring(#chartSource)
+			.. " chars (limit "
+			.. tostring(MAX_SOURCE_CHARS)
+			.. ")"
+		M.lastReport = rep
+		return rep
+	end
+	rep.chartSourceChars = #chartSource
+	local timeline, timelineInfo = extractTimeline(decoded)
+	rep.timeline = timelineInfo
+
+	local audioInfo, audioErr = buildAudioInfo(basePath, song, diffEntry)
+	if audioInfo == nil then
+		rep.stage = "audio-failed"
+		rep.err = audioErr
+		M.lastReport = rep
+		return rep
+	end
+
+	local ctx: any = {
+		refs = refs,
+		rep = rep,
+		phase = "preparing",
+		alive = true,
+		loadAttempted = false,
+		loadingTouched = false,
+		endedNaturally = false,
+		settingsApplied = false,
+		settingsRestored = false,
+		savedSettings = nil,
+		dataTable = refs.dataTable,
+		prevStageRemote = rawget(refs.networkFunctions, "stageRemote"),
+		soloStage = soloStage.stage,
+		soloSide = soloStage.side,
+		soloSpot = soloStage.spot,
+		prevAudio = nil,
+		registryKey = songKey .. "-" .. diffKey,
+		chartMod = nil,
+		holder = nil,
+		reqPatched = false,
+		requireWrapper = nil,
+		prevRequire = nil,
+		opponentSans = opponentIsSans(song, diffEntry),
+		hudApi = nil,
+		prevHudSettings = nil,
+		hudSettingsPatched = false,
+		timeline = timeline,
+		cleanupDone = {},
+		teardownReport = {},
+		counts = {
+			eventsFired = 0,
+			eventsFailed = 0,
+			bpmNativeSkipped = 0,
+			whitelistedNoop = 0,
+			whitelistedSamples = {},
+			unsupportedEvents = 0,
+			unsupportedNames = {},
+			oppHitApplied = 0,
+			oppHitSkippedSans = 0,
+			oppHitSkippedFloor = 0,
+			oppHitFailed = 0,
+			menuPersistenceWritesBlocked = 0,
+		},
+	}
+	activeCtx = ctx
+	M.playing = true
+
+	local function abort(stage: string, err: any): any
+		rep.stage = stage
+		rep.err = tostring(err)
+		ctx.phase = "cleaning"
+		local teardown = doTeardown(ctx)
+		rep.teardown = teardown
+		if teardown.ok then
+			activeCtx = nil
+			M.playing = false
+		else
+			rep.stage = "cleanup-incomplete"
+		end
+		M.lastReport = rep
+		return rep
+	end
+
+	-- Local-only guard first: nothing below may reach the network.
+	if not installGuard() then
+		return abort("guard-unavailable", guard.installError or "hookmetamethod/getnamecallmethod unavailable")
+	end
+	guard.active = true
+	guard.blocked = 0
+	guard.samples = {}
+	local hiddenSelector, hideError = hideSongSelectorForPlay(ctx)
+	if not hiddenSelector then
+		return abort("selector-hide-failed", hideError or "selector hide failed")
+	end
+
+	-- Temporary settings, captured by loadSong's clone and restored
+	-- immediately after loadSong returns (see below).
+	do
+		local dataTable = refs.dataTable
+		ctx.savedSettings = {
+			FakeOpponentInput = rawget(dataTable, "FakeOpponentInput"),
+			DisableOpponentStrums = rawget(dataTable, "DisableOpponentStrums"),
+			MedalAutoclip = rawget(dataTable, "MedalAutoclip"),
+			AutomaticBotplay = rawget(dataTable, "AutomaticBotplay"),
+			SVChanges = rawget(dataTable, "SVChanges"),
+		}
+		ctx.settingsApplied = true
+		rawset(dataTable, "FakeOpponentInput", true)
+		rawset(dataTable, "DisableOpponentStrums", true)
+		rawset(dataTable, "MedalAutoclip", false)
+		rawset(dataTable, "AutomaticBotplay", false)
+		rawset(dataTable, "SVChanges", true)
+	end
+
+	-- Loading pre-flip with empty sides avoids the LoadingScreen overhead
+	-- InvokeServer for each side.
+	do
+		ctx.loadingTouched = true
+		local okPre, errPre = atGameIdentity(function()
+			return rawget(refs.env, "enterLoadingState")({
+				Sides = { L = {}, R = {} },
+				PlayerAmmo = { L = 0, R = 0 },
+				IsSolo = soloStage.singleplayerAttr == true,
+				Mod = modName,
+				Song = rep.songName,
+				Difficulty = diffKey,
+				Rate = rate,
+			})
+		end)
+		if not okPre then
+			restoreTempSettings(ctx)
+			return abort("loading-preflip-failed", errPre)
+		end
+	end
+
+	-- Temporary package under ReplicatedStorage.
+	do
+		local rs = game:GetService("ReplicatedStorage")
+		local old = rs:FindFirstChild("PFNCustomSongs_Play")
+		if old ~= nil then
+			pcall(function()
+				old:Destroy()
+			end)
+		end
+		local holder = Instance.new("Folder")
+		holder.Name = "PFNCustomSongs_Play"
+		ctx.holder = holder
+		local chartMod = Instance.new("ModuleScript")
+		chartMod.Name = diffKey
+		ctx.chartMod = chartMod
+		local okSrc, errSrc = pcall(function()
+			chartMod.Source = chartSource
+		end)
+		if not okSrc then
+			return abort("chart-source-failed", errSrc)
+		end
+		chartMod.Parent = holder
+		local songFolder = Instance.new("Folder")
+		songFolder.Name = songKey
+		songFolder:SetAttribute("DisplayName", rep.songName)
+		songFolder.Parent = holder
+		local modFolder = Instance.new("Folder")
+		modFolder.Name = modName
+		modFolder.Parent = holder
+		holder.Parent = rs
+		ctx.songFolder = songFolder
+		ctx.modFolder = modFolder
+		-- No executor-side require probe here: in Frost even `return 42`
+		-- fails to require a newly created ModuleScript from the executor
+		-- thread. The Client-side require-wrap below is the intended path
+		-- (and logs its calls into rep.requireCalls).
+	end
+
+	-- Narrow require patch: only this chart ModuleScript is substituted.
+	do
+		local env = refs.env
+		local prev = rawget(env, "require")
+		-- Preserve nil exactly: env.require may inherit the normal global via
+		-- its metatable, and writing globalRequire back would leak our patch.
+		ctx.prevRequire = prev
+		local baseReq = prev or globalRequire
+		local chartMod = ctx.chartMod
+		rep.requireCalls = {}
+		local wrapper = function(mod: any, ...)
+			local entry: any = {
+				matched = mod == chartMod,
+				modType = type(mod),
+				identity = type(getthreadidentityFn) == "function" and getthreadidentityFn() or nil,
+			}
+			pcall(function()
+				entry.modPath = mod:GetFullName()
+			end)
+			table.insert(rep.requireCalls, entry)
+			if mod == chartMod then
+				return chartJson
+			end
+			return baseReq(mod, ...)
+		end
+		ctx.requireWrapper = wrapper
+		local okPatch = pcall(function()
+			rawset(env, "require", wrapper)
+		end)
+		ctx.reqPatched = okPatch and rawget(env, "require") == wrapper
+		if not ctx.reqPatched then
+			return abort("require-patch-failed", "could not patch client env.require")
+		end
+	end
+
+	-- Registry audio for this load only (cleared in teardown).
+	do
+		local installed = M._installed
+		local songs = rawget(installed.entry, "Songs")
+		local entry = rawget(songs, ctx.registryKey)
+		if type(entry) ~= "table" then
+			return abort("registry-entry-missing", ctx.registryKey)
+		end
+		ctx.prevAudio = rawget(entry, "Audio")
+		rawset(entry, "Audio", audioInfo)
+	end
+
+	rep.stage = "loading"
+	do
+		local pkg = {
+			Chart = ctx.chartMod,
+			Song = ctx.songFolder,
+			Mod = ctx.modFolder,
+			ModchartsEnabled = false,
+			GimmicksEnabled = false,
+		}
+		ctx.loadAttempted = true
+		local playersTable: any = { L = {}, R = {} }
+		local localPlayer = game:GetService("Players").LocalPlayer
+		if localPlayer ~= nil and (soloStage.side == "L" or soloStage.side == "R") then
+			playersTable[soloStage.side][1] = localPlayer
+		end
+		-- Load trace: records how far loadSong gets before returning/aborting.
+		local loadTrace: any = {}
+		local traceDone = false
+		local traceStart = os.clock()
+		local lastTraceKey = ""
+		local loadingLabel: any = nil
+		pcall(function()
+			loadingLabel = localPlayer.PlayerGui.Main.Loading:FindFirstChild("LoadingLabel")
+		end)
+		local function traceSample(tag: string)
+			local sp = rawget(refs.globals, "songPlayer")
+			local sample: any = {
+				tag = tag,
+				t = math.floor((os.clock() - traceStart) * 1000),
+				inSong = rawget(refs.state, "inSong"),
+				loadedSong = rawget(refs.state, "loadedSong"),
+				stageRemote = rawget(refs.networkFunctions, "stageRemote") ~= nil,
+				hasSongData = rawget(refs.globals, "songData") ~= nil,
+				hasRawSong = rawget(refs.globals, "rawSong") ~= nil,
+				timeLength = type(sp) == "table" and rawget(sp, "timeLength") or nil,
+				paused = type(sp) == "table" and rawget(sp, "paused") or nil,
+				unspawned = countKeys(rawget(refs.globals, "UnspawnedNotes")),
+				notes = countKeys(rawget(refs.globals, "Notes")),
+				strums = countKeys(rawget(refs.globals, "Strums")),
+				hudSettings = type(rawget(rawget(refs.globals, "HUDApi") or {}, "Settings")),
+				loadingText = loadingLabel ~= nil and tostring(loadingLabel.Text) or "",
+			}
+			local key = table.concat({
+				tostring(sample.inSong),
+				tostring(sample.loadedSong),
+				tostring(sample.stageRemote),
+				tostring(sample.hasSongData),
+				tostring(sample.hasRawSong),
+				tostring(sample.timeLength),
+				tostring(sample.paused),
+				tostring(sample.unspawned),
+				tostring(sample.notes),
+				tostring(sample.strums),
+				sample.loadingText,
+			}, "|")
+			if key ~= lastTraceKey then
+				lastTraceKey = key
+				table.insert(loadTrace, sample)
+			end
+		end
+		traceSample("before")
+		task.spawn(function()
+			while not traceDone and #loadTrace <= 300 do
+				traceSample("poll")
+				task.wait(0.01)
+			end
+		end)
+		local okLoad, errLoad = atGameIdentity(function()
+			return refs.loadSong(
+				pkg,
+				soloStage.side,
+				rate,
+				soloStage.stage,
+				{ L = {}, R = {} },
+				0,
+				playersTable,
+				nil,
+				nil
+			)
+		end)
+		traceDone = true
+		traceSample("after")
+		rep.loadTrace = loadTrace
+		-- Settings were only needed for loadSong's clone above.
+		restoreTempSettings(ctx)
+		rep.load_ok = okLoad
+		if not okLoad then
+			return abort("load-failed", errLoad)
+		end
+		rep.load_inSong = rawget(refs.state, "inSong")
+		rep.load_loadedSong = rawget(refs.state, "loadedSong")
+		rep.stageRemoteAfterLoad = rawget(refs.networkFunctions, "stageRemote") ~= nil
+		if rep.load_inSong ~= true then
+			return abort(
+				"load-aborted",
+				"loadSong returned without an error but inSong=false; Afternight took its internal abruptGameEnd path"
+			)
+		end
+	end
+
+	-- loadSong set stageRemote from the solo stage's Hits remote. Keep it
+	-- for this run: the stage context (cameras/bot) needs it, and the
+	-- active namecall guard blocks/counts any FireServer/InvokeServer
+	-- attempts (including SongLoaded/SongStarted) instead of sending them.
+	rep.stageRemoteKeptForRun = rawget(refs.networkFunctions, "stageRemote") ~= nil
+	-- The local LoadSong route can leave BaseHUD.Settings unset before the
+	-- Start listener calls SetVisibility. Preserve the prior value and provide
+	-- a shallow snapshot of live settings for this run when that happens.
+	do
+		local hudApi = rawget(refs.globals, "HUDApi")
+		rep.hudSettingsBeforeStart = type(hudApi) == "table" and type(rawget(hudApi, "Settings")) or "unavailable"
+		if type(hudApi) == "table" and type(rawget(hudApi, "Settings")) ~= "table" then
+			ctx.hudApi = hudApi
+			ctx.prevHudSettings = rawget(hudApi, "Settings")
+			ctx.hudSettingsPatched = true
+			rawset(hudApi, "Settings", table.clone(refs.dataTable))
+			rep.hudSettingsFallback = true
+		end
+	end
+
+	local startFn = rawget(rawget(refs.networkFunctions, "remoteListen"), "Start")
+	if type(startFn) ~= "function" then
+		return abort("no-start-listener", "NetworkFunctions.remoteListen.Start missing")
+	end
+	rep.stage = "starting"
+	local okStart, errStart = atGameIdentity(function()
+		return startFn(0)
+	end)
+	rep.start_ok = okStart
+	if not okStart then
+		return abort("start-failed", errStart)
+	end
+	rep.start_loadedSong = rawget(refs.state, "loadedSong")
+
+	ctx.phase = "playing"
+	task.spawn(schedulerLoop, ctx)
+	task.spawn(watcherLoop, ctx)
+
+	rep.stage = "playing"
+	rep.ok = true
+	M.lastReport = rep
+	return rep
+end
+
+-- ---------------------------------------------------------------------------
+-- Install / uninstall
+-- ---------------------------------------------------------------------------
+
+local function removeValue(list: any, value: any): boolean
+	if type(list) ~= "table" then
+		return false
+	end
+	for i, v in ipairs(list) do
+		if v == value then
+			table.remove(list, i)
+			return true
+		end
+	end
+	return false
+end
+
+function M.install(opts: any)
+	opts = opts or {}
+	local basePath = tostring(opts.basePath or DEFAULT_BASE_PATH)
+	local modName = tostring(opts.modName or DEFAULT_MOD_NAME)
+	local rep: any = { stage = "install", ok = false }
+	if M._installed ~= nil then
+		rep.stage = "already-installed"
+		rep.ok = true
+		M.lastReport = rep
+		return rep
+	end
+	if activeCtx ~= nil then
+		rep.stage = "already-playing"
+		M.lastReport = rep
+		return rep
+	end
+	if not isSafeRel(basePath) then
+		rep.stage = "bad-base-path"
+		rep.err = "basePath must be a safe executor-relative folder path"
+		M.lastReport = rep
+		return rep
+	end
+	if string.match(modName, "^[%w_%-]+$") == nil then
+		rep.stage = "bad-mod-name"
+		M.lastReport = rep
+		return rep
+	end
+	local prevBasePath, prevModName = M._basePath, M._modName
+	M._basePath = basePath
+	M._modName = modName
+
+	local okPf, pf = preflightImpl(basePath, modName, true)
+	rep.gates = pf.gates
+	rep.pools_before = pf.pools
+	if not okPf then
+		M._basePath, M._modName = prevBasePath, prevModName
+		rep.stage = pf.stage
+		rep.errors = pf.errors
+		M.lastReport = rep
+		return rep
+	end
+	local refs = M._refs
+	local manifest = loadManifest(basePath)
+
+	-- Difficulty types first (renderDiffs needs them registered).
+	do
+		local songs = rawget(manifest, "songs")
+		for _, song in ipairs(songs) do
+			if type(song) == "table" then
+				local diffs = rawget(song, "difficulties")
+				if type(diffs) == "table" then
+					for _, d in ipairs(diffs) do
+						if type(d) == "table" then
+							local key = canonicalDiffName(refs, d)
+							local okDiff, diffStatus = ensureDifficultyType(refs, key)
+							if not okDiff then
+								rep.stage = "difficulty-failed"
+								rep.err = diffStatus
+								M.lastReport = rep
+								return rep
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	local songIds = refs.songIds
+	local prevEntry = rawget(songIds, modName)
+	local entry = buildRegistryEntry(refs, manifest)
+	local importColor = ColorSequence.new(Color3.fromRGB(255, 170, 0))
+	rawset(songIds, modName, entry)
+
+	if not installFirePatch(refs) then
+		rawset(songIds, modName, prevEntry)
+		rep.stage = "firepatch-failed"
+		M.lastReport = rep
+		return rep
+	end
+
+	-- Native selector preview: when a difficulty is selected, SongSelectV2
+	-- reads category.dataPath.Songs[displayName .. "-" .. diff].Audio and
+	-- loads it into its separate local SongPreview player. Attach the same
+	-- local Content audio used for Play so browsing previews the imported
+	-- song without any server Play/LoadSong call. A missing preview file is
+	-- recorded but does not fail install.
+	do
+		local previewOk = 0
+		local previewFailed: { string } = {}
+		local songs = rawget(manifest, "songs")
+		if type(songs) == "table" then
+			for i, song in ipairs(songs) do
+				if type(song) == "table" then
+					local id = songIdOf(song, i)
+					local diffs = rawget(song, "difficulties")
+					if type(diffs) == "table" then
+						for _, d in ipairs(diffs) do
+							if type(d) == "table" then
+								local key = canonicalDiffName(refs, d)
+								local reg = rawget(entry.Songs, id .. "-" .. key)
+								if type(reg) == "table" then
+									local audioInfo, audioErr = buildAudioInfo(basePath, song, d)
+									if audioInfo ~= nil then
+										rawset(reg, "Audio", audioInfo)
+										previewOk += 1
+									else
+										table.insert(previewFailed, id .. "-" .. key .. ": " .. tostring(audioErr))
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		rep.previewAudio = { ok = previewOk, failed = previewFailed }
+	end
+
+	local selector = refs.selector
+	local previousCategory = rawget(selector, "curCat")
+	local categoryIcon = loadCategoryIcon(basePath, manifest)
+	local catSongs: { any } = {}
+	do
+		local songs = rawget(manifest, "songs")
+		for i, song in ipairs(songs) do
+			if type(song) == "table" then
+				local diffState: any = {}
+				local diffs = rawget(song, "difficulties")
+				if type(diffs) == "table" then
+					for _, d in ipairs(diffs) do
+						if type(d) == "table" then
+							local key = canonicalDiffName(refs, d)
+							local stats = rawget(d, "stats")
+							local hasEvents = (type(stats) == "table" and (tonumber(rawget(stats, "events")) or 0) > 0)
+								or (type(rawget(d, "eventReport")) == "table" and #rawget(d, "eventReport") > 0)
+							local durationMs = type(stats) == "table" and tonumber(rawget(stats, "durationMs")) or nil
+							diffState[key] = {
+								name = key,
+								BPM = tonumber(rawget(d, "bpm")) or tonumber(rawget(song, "bpm")),
+								Keycount = 4,
+								Rating = { L = "N/A", R = "N/A" },
+								HasEvents = hasEvents,
+								HasGimmicks = false,
+								HasModchart = false,
+								HasCopyright = false,
+								AudioLength = durationMs ~= nil and durationMs / 1000 or nil,
+								credits = tostring(rawget(manifest, "artist") or ""),
+							}
+						end
+					end
+				end
+				local displayName = tostring(rawget(song, "title") or songIdOf(song, i))
+				table.insert(catSongs, {
+					name = displayName,
+					pfnId = songIdOf(song, i),
+					diffs = diffState,
+					credits = tostring(rawget(manifest, "artist") or ""),
+					color = importColor,
+					prefix = "",
+					icon = categoryIcon,
+				})
+			end
+		end
+	end
+
+	local catState: any = {
+		name = modName,
+		displayName = tostring(rawget(manifest, "title") or "PFN Custom Songs") .. " (Local)",
+		songs = catSongs,
+		icon = categoryIcon,
+		credits = tostring(rawget(manifest, "artist") or "Local import"),
+		color = importColor,
+		prefix = "",
+		weeks = {},
+		isFolder = false,
+		showFCIcon = false,
+		lockedFolder = false,
+		displayWeeks = false,
+		alwaysVisible = false,
+		alphabeticalSort = false,
+		dataPath = entry,
+	}
+	local okCat, catResult = pcall(function()
+		return selector:addCategory(catState)
+	end)
+	if not okCat or type(catResult) ~= "table" then
+		restoreFirePatch()
+		rawset(songIds, modName, prevEntry)
+		rep.stage = "addCategory-failed"
+		rep.err = tostring(catResult)
+		M.lastReport = rep
+		return rep
+	end
+
+	M._installed = {
+		refs = refs,
+		entry = entry,
+		prevEntry = prevEntry,
+		category = catResult,
+		songTables = catSongs,
+		previousCategory = previousCategory,
+		basePath = basePath,
+		modName = modName,
+	}
+	rep.stage = "installed"
+	rep.ok = true
+	rep.modName = modName
+	rep.basePath = basePath
+	rep.songCount = #catSongs
+	rep.normalDifficultyKey = canonicalNormalKey(refs)
+	M.lastReport = rep
+	return rep
+end
+
+function M.uninstall()
+	local rep: any = { stage = "uninstall", ok = false, steps = {} }
+	local installed = M._installed
+	if installed == nil then
+		rep.stage = "not-installed"
+		rep.ok = true
+		M.lastReport = rep
+		return rep
+	end
+	if activeCtx ~= nil then
+		local stopRep = M.stop()
+		rep.stop = stopRep
+		if not stopRep.ok then
+			rep.stage = "cleanup-incomplete"
+			rep.err = "stop() did not finish; retry uninstall()"
+			M.lastReport = rep
+			return rep
+		end
+	end
+	local refs = installed.refs or M._refs
+	local allOk = true
+	local function step(name: string, fn: any)
+		local ok, err = pcall(fn)
+		if ok then
+			rep.steps[name] = "ok"
+		else
+			rep.steps[name] = "FAIL: " .. tostring(err)
+			allOk = false
+		end
+	end
+
+	step("category", function()
+		local selector = refs.selector
+		local cat = installed.category
+		local curSong = rawget(selector, "curSong")
+		if type(curSong) == "table" and rawget(curSong, "category") == cat then
+			local deselect = selector.deselectSong
+			if type(deselect) == "function" then
+				selector:deselectSong()
+			end
+		end
+		local wasCurrent = rawget(selector, "curCat") == cat
+		removeValue(rawget(selector, "categories"), cat)
+		removeValue(rawget(selector, "mods"), cat)
+		removeValue(rawget(selector, "folders"), cat)
+		for _, songTable in ipairs(installed.songTables) do
+			removeValue(rawget(selector, "songs"), songTable)
+		end
+		if wasCurrent then
+			local previous = installed.previousCategory
+			local categories = rawget(selector, "categories")
+			local previousStillPresent = type(categories) == "table"
+				and type(previous) == "table"
+				and table.find(categories, previous) ~= nil
+			if previousStillPresent then
+				local selectCategory = selector.selectCategory
+				if type(selectCategory) == "function" then
+					selectCategory(selector, previous)
+				end
+			else
+				rawset(selector, "curCat", nil)
+				local songScroll = rawget(selector, "songScroll")
+				if type(songScroll) == "table" and type(songScroll.setItems) == "function" then
+					songScroll:setItems({})
+				end
+			end
+		end
+		rawset(selector, "curDiff", nil)
+		pcall(function()
+			selector:renderMods()
+		end)
+	end)
+	step("registry", function()
+		local songIds = refs.songIds
+		if rawget(songIds, installed.modName) == installed.entry then
+			rawset(songIds, installed.modName, installed.prevEntry)
+		end
+	end)
+	step("fireServer", function()
+		if not restoreFirePatch() then
+			error("fireServer wrapper was superseded or could not be restored")
+		end
+	end)
+	step("namecall-guard", function()
+		if guard.installed and not restoreGuard() then
+			error("namecall guard could not be restored")
+		end
+	end)
+	step("global-slot", function()
+		if executor[GLOBAL_KEY] == M then
+			executor[GLOBAL_KEY] = nil
+		end
+	end)
+
+	rep.ok = allOk
+	if allOk then
+		M._installed = nil
+		M._refs = nil
+		rep.stage = "uninstalled"
+		rep.note = "An added difficulty type (if any) stays registered in the selector; there is no removal API."
+	else
+		rep.stage = "cleanup-incomplete"
+		rep.err = "one or more uninstall steps failed; retry uninstall()"
+	end
+	M.lastReport = rep
+	return rep
+end
+
+function M.preflight()
+	local ok, rep = preflightImpl(M._basePath, M._modName)
+	M.lastReport = rep
+	return ok, rep
+end
+
+function M.play(songQuery: any, opts: any)
+	opts = opts or {}
+	return startLocalPlay(songQuery, opts.difficulty or opts.diff, opts.rate)
+end
+
+function M.soloStage()
+	local refs = M._refs
+	if type(refs) ~= "table" then
+		local resolved, err = resolveLocators()
+		if resolved == nil then
+			return { ok = false, error = err }
+		end
+		refs = resolved
+	end
+	local ctx, ctxErr, info = findSoloStageContext(refs)
+	return {
+		ok = ctx ~= nil,
+		error = ctxErr,
+		info = info,
+		context = ctx ~= nil and {
+			stageIndex = ctx.stageIndex,
+			spot = ctx.spot,
+			side = ctx.side,
+			dist = ctx.dist,
+			singleplayerAttr = ctx.singleplayerAttr,
+			selectorSolo = ctx.selectorSolo,
+		} or nil,
+	}
+end
+
+function M.status()
+	return {
+		version = M.VERSION,
+		installed = M._installed ~= nil,
+		playing = activeCtx ~= nil,
+		phase = activeCtx ~= nil and activeCtx.phase or "idle",
+		modName = M._modName,
+		basePath = M._basePath,
+		guard = { installed = guard.installed, active = guard.active, blocked = guard.blocked, samples = guard.samples },
+		fireServer = {
+			installed = firePatch.installed,
+			swallowedPick = firePatch.swallowedPick,
+			localPlay = firePatch.localPlay,
+			blockedDuringRun = firePatch.blockedDuringRun,
+			samples = firePatch.samples,
+		},
+		counts = activeCtx ~= nil and activeCtx.counts or nil,
+		lastReport = M.lastReport,
+	}
+end
+
+function M.listSongs()
+	local manifest, err = loadManifest(M._basePath)
+	if manifest == nil then
+		return { ok = false, error = err }
+	end
+	local out: { any } = {}
+	for i, song in ipairs(rawget(manifest, "songs")) do
+		if type(song) == "table" then
+			local diffs: { any } = {}
+			local rawDiffs = rawget(song, "difficulties")
+			if type(rawDiffs) == "table" then
+				for _, d in ipairs(rawDiffs) do
+					if type(d) == "table" then
+						table.insert(diffs, tostring(rawget(d, "id") or rawget(d, "name") or "?"))
+					end
+				end
+			end
+			table.insert(out, {
+				id = songIdOf(song, i),
+				title = tostring(rawget(song, "title") or ""),
+				bpm = tonumber(rawget(song, "bpm")),
+				difficulties = diffs,
+			})
+		end
+	end
+	return { ok = true, count = #out, songs = out }
+end
+
+-- Idempotent re-execution: clean up a previous instance's hooks/category
+-- before this new instance is used.
+do
+	local prev: any = nil
+	pcall(function()
+		prev = executor[GLOBAL_KEY]
+	end)
+	if type(prev) == "table" and prev ~= M and type(prev.uninstall) == "function" then
+		local okPrev, resPrev = pcall(prev.uninstall)
+		M._reexecCleanup = {
+			ok = okPrev and type(resPrev) == "table" and rawget(resPrev, "ok") == true,
+			stage = type(resPrev) == "table" and tostring(rawget(resPrev, "stage")) or tostring(resPrev),
+		}
+	end
+	pcall(function()
+		executor[GLOBAL_KEY] = M
+	end)
+end
+
+return M
