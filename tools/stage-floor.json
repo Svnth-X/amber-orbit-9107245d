@@ -1,0 +1,13 @@
+{
+  "name": "RehearsalFloor",
+  "profile": "default",
+  "ground_is_parts": "The song stage is a portable set with a level performance deck.",
+  "open_edges": "The host controls the audience boundary and camera side of the set.",
+  "parts_are_deliberate": "The decks must stay flat for the host's two avatar anchors.",
+  "volume": {"bounds": [[-18,-48,-10],[18,28,10]], "killPlane": -40, "ringOutOffset": 10, "lift": 8},
+  "parts": [{"id": "Floor", "size": [36,1,20], "pos": [0,-0.5,0], "roles": ["arena_floor"]}],
+  "spawns": [[-6,3,0],[6,3,0]],
+  "intent": {"reachable": ["Floor"], "transit": [], "reachableOnlyBy": {},
+             "ringOut": {"counterplay": "none", "minWindow": 0, "from": ["Floor"]}},
+  "sightlines": {"minClearFraction": 0, "maxClearFraction": 1}
+}

@@ -72,6 +72,25 @@ def write_pack(root, *, source_chart=None, meta=None, voices=("Voices.ogg",)):
 
 
 class ChartConversionTests(unittest.TestCase):
+    def test_absolute_camera_keeps_interrupted_moves_and_step_flashes(self):
+        data = chart()
+        data["events"] = [
+            {"time": 5, "name": "Camera Position", "params": [720, 500, True, 1, "elastic", "Out", False]},
+            {"time": 65.125, "name": "Camera Position", "params": [720, 500, True, 1, "sine", "Out", False]},
+            {"time": 125, "name": "Camera Flash", "params": [True, -16777216, 4, "camHUD"]},
+            {"time": 200, "name": "Camera Flash", "params": [False, -1, 1, "camHUD"]},
+        ]
+        out, _ = IMPORTER.convert_chart(data, metadata(), position_origin=(700, 500))
+        camera = out["song"]["camEvents"]
+        self.assertEqual([c["StrumTime"] for c in camera], [0, 5, 65.125])
+        self.assertEqual(camera[1]["Position"], {"X": 20, "Y": 0})
+        self.assertEqual(camera[1]["Easing"], "Elastic")
+        self.assertEqual(camera[2]["Easing"], "Sine")
+        self.assertEqual(out["song"]["events"], [
+            [125, [["Afternight Fade Underlay", 0.5, 1]]],
+            [200, [["Afternight Fade Underlay", 0, 0], ["Afternight Flash", 0.125, "#FFFFFF"]]],
+        ])
+
     def test_pair_mapping_and_precision_are_preserved(self):
         original = chart()
         before = copy.deepcopy(original)
@@ -156,8 +175,9 @@ class ChartConversionTests(unittest.TestCase):
         self.assertEqual(result["song"]["bpm"], 185)
         self.assertEqual(report["sourceBpm"], 92.5)
         self.assertEqual(result["bpmChanges"], [{"startTime": 0, "bpm": 185}])
-        self.assertEqual(result["pfnEvents"], source["events"])
-        self.assertAlmostEqual(result["pfnEvents"][1]["time"] / (60000 / 185), 287)
+        self.assertEqual(report["sourceEvents"], source["events"])
+        self.assertEqual(result["pfnEvents"], [])
+        self.assertAlmostEqual(result["song"]["events"][0][0] / (60000 / 185), 287)
         self.assertFalse(result["song"]["notes"][0]["changeBPM"])
 
     def test_simultaneous_events_and_stacked_notes_are_retained_and_reported(self):
@@ -170,7 +190,9 @@ class ChartConversionTests(unittest.TestCase):
         ]
         result, report = IMPORTER.convert_chart(source, metadata())
         self.assertEqual(len(rows(result)), 4)
-        self.assertEqual(result["pfnEvents"], source["events"])
+        self.assertEqual(report["sourceEvents"], source["events"])
+        self.assertEqual(result["song"]["camEvents"], [{"StrumTime": 0, "Target": 0}])
+        self.assertEqual(result["pfnEvents"], [])
         duplicates = report["duplicates"]
         self.assertEqual(duplicates["noteTimestamps"], [{"time": 1, "count": 4, "lanes": [1, 1, 2, 5]}])
         self.assertEqual(duplicates["noteLanes"][0]["count"], 2)
@@ -190,16 +212,62 @@ class ChartConversionTests(unittest.TestCase):
             {"time": 6, "name": "Scroll Speed Change", "params": [True, 2.8, 4, "linear", "In", False]},
         ]
         result, report = IMPORTER.convert_chart(source, metadata())
-        self.assertEqual(result["pfnEvents"], sorted(source["events"], key=lambda event: event["time"]))
-        self.assertEqual(result["song"]["camEvents"], [])
-        self.assertEqual(result["song"]["events"], [])
+        self.assertEqual(report["sourceEvents"], source["events"])
+        self.assertEqual([e["time"] for e in result["pfnEvents"]], [1, 2, 3, 20])
+        self.assertEqual(result["song"]["camEvents"], [{"StrumTime": 0, "Target": 2}])
+        self.assertEqual(result["song"]["events"], [
+            [4, [["Codename Camera Bop", [4, 0.1], ""]]],
+            [5, [["Codename Play Animation", [0, "ugh", True], ""]]],
+            [6, [["Codename Scroll Speed Change", [True, 2.8, 4, "linear", "In", False], ""]]],
+        ])
         self.assertNotIn("Vector2", json.dumps(result))
         statuses = {entry["name"]: entry for entry in report["eventReport"]}
-        self.assertEqual(statuses["Camera Movement"]["status"], "supported-port")
+        self.assertEqual(statuses["Camera Movement"]["status"], "native")
         self.assertEqual(statuses["Unknown Effect"]["status"], "unsupported")
         self.assertEqual(statuses["HScript Call"]["status"], "partial-port")
         calls = {entry["name"]: entry["status"] for entry in statuses["HScript Call"]["calls"]}
-        self.assertEqual(calls, {"beatSwitch": "supported-port", "tankShoot": "supported-port", "arbitraryFunction": "unsupported"})
+        self.assertEqual(calls, {"beatSwitch": "counted-noop", "tankShoot": "counted-noop", "arbitraryFunction": "unsupported"})
+
+    def test_codename_camera_indices_conflicts_offset_and_invalid_target(self):
+        source = chart()
+        source["strumLines"][:2] = reversed(source["strumLines"][:2])
+        source["events"] = [
+            {"time": 125, "name": "Camera Movement", "params": [1]},
+            {"time": 200, "name": "Camera Movement", "params": [0]},
+            {"time": 200, "name": "Camera Movement", "params": [2]},
+            {"time": 300, "name": "Camera Movement", "params": [2, True, 3, "sine", "Out", 24, -10]},
+            {"time": 400, "name": "Camera Movement", "params": [99]},
+            {"time": 500, "name": "Camera Movement", "params": [0, False]},
+            {"time": 500, "name": "Play Animation", "params": [0, "hey", True]},
+        ]
+        before = copy.deepcopy(source)
+        result, report = IMPORTER.convert_chart(source, metadata())
+        self.assertEqual(source, before)
+        self.assertEqual(result["song"]["camEvents"], [
+            {"StrumTime": 0, "Target": 1}, {"StrumTime": 125, "Target": 0},
+            {"StrumTime": 200, "Target": 2},
+            {"StrumTime": 300, "Target": 2, "Position": {"X": 24, "Y": -10},
+             "Duration": 3, "Easing": "Sine", "EasingDirection": "Out"},
+            {"StrumTime": 500, "Target": 1, "Easing": "Instant"},
+        ])
+        self.assertEqual(result["song"]["events"], [[500, [["Codename Play Animation", [1, "hey", True], ""]]]])
+        self.assertEqual(report["eventReport"][0]["deliveries"]["unsupported"], 1)
+        self.assertFalse(result["pfnEvents"])
+
+    def test_codename_single_camera_zoom_and_instant_scroll(self):
+        source = chart()
+        source["events"] = [
+            {"time": 100, "name": "Add Camera Zoom", "params": [0.05, "camHUD"]},
+            {"time": 200, "name": "Add Camera Zoom", "params": [0.1, "camGame"]},
+            {"time": 200, "name": "Scroll Speed Change", "params": [False, 2.5, 8, "linear", "In"]},
+            {"time": 250, "name": "Camera Modulo Change", "params": [8, 1, "STEP"]},
+        ]
+        result, _ = IMPORTER.convert_chart(source, metadata())
+        self.assertEqual(result["song"]["events"], [
+            [100, [["Add Camera Zoom", 0, 0.05]]],
+            [200, [["Add Camera Zoom", 0.1, 0], ["Codename Scroll Speed Change", [False, 2.5, 0, "linear", "In"], ""]]],
+            [250, [["Codename Camera Bop", [2, 1, "STEP"], ""]]],
+        ])
 
     def test_known_callback_name_does_not_authorize_an_unknown_signature(self):
         source = chart()
@@ -482,7 +550,7 @@ def write_psych_pack(root):
     }}
     (pack / "data" / "testsong" / "testsong.json").write_text(json.dumps(chart), encoding="utf-8")
     (pack / "data" / "testsong" / "events.json").write_text(json.dumps(
-        {"song": {"events": [[1000, [["Play Animation", "bf", "hey"]]]]}}), encoding="utf-8")
+        {"song": {"events": [[1000, [["Play Animation", "hey", "bf"]]]]}}), encoding="utf-8")
     (pack / "data" / "testsong" / "script.lua").write_bytes(b"-- fixture script; must not be copied or executed\n")
     (pack / "characters" / "opp.json").write_text(json.dumps({"healthicon": "icon-opp"}), encoding="utf-8")
     (pack / "images" / "icons" / "icon-opp.png").write_bytes(b"fake-png-bytes")
@@ -498,6 +566,284 @@ class PsychPackTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.output = self.root / "output"
 
+    def test_yerman_zoom_uses_previous_default_and_reviewed_handler(self):
+        adapter = IMPORTER.yerman_effects
+        data = {"song": "fixture", "bpm": 120, "notes": [{"sectionNotes": [[0, 1, 0]]}],
+                "events": [[100, [["Zoom Camera", "1.2", ""]]],
+                           [200, [["CamZoom Change", "sub", ".25"]]],
+                           [300, [["CamZoom Change", "add", ""]]],
+                           [400, [["CamZoom Change", "add", 0.05]]]]}
+        hashes = {adapter.H_ZOOM_CAMERA, adapter.H_CAMZOOM_CHANGE}
+        out, report = IMPORTER.convert_psych_chart(data, collection="yerman", script_hashes=hashes, stage_zoom=2)
+        self.assertEqual(out["song"]["events"], [[100, [["Set Camera Zoom", 0.6, 0]]],
+                                                 [200, [["Set Camera Zoom", 0.475, 0]]],
+                                                 [400, [["Set Camera Zoom", 0.5, 0]]]])
+        self.assertEqual([e["time"] for e in out["pfnEvents"]], [300])
+        row = next(r for r in report["eventReport"] if r["name"] == "CamZoom Change")
+        self.assertEqual(row["deliveries"], {"song.events": 2, "pfnEvents": 1})
+        for pack, scripts in (("yerman", {adapter.H_ZOOM_CAMERA}), ("otherfloor", hashes)):
+            out, _ = IMPORTER.convert_psych_chart(data, collection=pack, script_hashes=scripts)
+            self.assertEqual([e["time"] for e in out["pfnEvents"] if e["name"] == "CamZoom Change"], [200, 300, 400])
+
+    def test_yerman_zoom_preserves_invalid_changes(self):
+        invalid = [["add"], ["add", None], ["add", True], ["add", "nan"], ["sub", "1_0"],
+                   ["add", "1_0"], ["add", "1e308"], ["sub", "1"], [" add", ".1"], ["ADD", ".1"]]
+        data = {"song": "fixture", "bpm": 120, "notes": [{"sectionNotes": [[0, 1, 0]]}],
+                "events": [[100, [["CamZoom Change", *args] for args in invalid]],
+                           [200, [["CamZoom Change ", "add", ".1"]]],
+                           [300, [["CamZoom Change", "sub", ".25"]]]]}
+        out, report = IMPORTER.convert_psych_chart(data, collection="yerman", stage_zoom=0.5,
+                                                  script_hashes={IMPORTER.yerman_effects.H_CAMZOOM_CHANGE})
+        self.assertEqual(out["pfnEvents"], report["sourceEvents"][:-1])
+        self.assertEqual(out["song"]["events"], [[300, [["Set Camera Zoom", 0.5, 0]]]])
+
+    def test_yerman_contrast_does_not_persist_changes_over_per_frame_zoom(self):
+        adapter = IMPORTER.yerman_effects
+        data = {"song": "contrast", "bpm": 120, "notes": [
+            {"mustHitSection": False, "sectionNotes": [[0, 1, 0]]},
+            {"mustHitSection": True, "sectionNotes": [[2100, 1, 0]]}],
+            "events": [[250, [["CamZoom Change", "sub", "0.25"]]], [2250, [["CamZoom Change", "add", ""]]]]}
+        out, report = IMPORTER.convert_psych_chart(data, collection="yerman", stage_zoom=2.55,
+                                                  script_hashes={adapter.H_CAMZOOM_CHANGE, adapter.H_SONG_CONTRAST})
+        self.assertEqual(out["song"]["events"], [[0, [["Set Camera Zoom", 0.215686, 0]]],
+                                                 [2000, [["Set Camera Zoom", 0.294118, 0]]]])
+        self.assertEqual(out["pfnEvents"], report["sourceEvents"])
+        self.assertEqual(report["eventReport"][0]["status"], "unsupported")
+
+    def test_simpgirl_actions_require_reviewed_stage_and_rule(self):
+        source = {"song": "fixture", "bpm": 120, "notes": [{"sectionNotes": [[0, 1, 130]]}],
+                  "events": [[125, [["Stahen0", "", ""]]], [230, [["ortasikis", "", ""]]]]}
+        untouched, report = IMPORTER.convert_psych_chart(source, collection="simpgirl")
+        self.assertEqual(report["gameplay"], {})
+        self.assertEqual([e["name"] for e in untouched["pfnEvents"]], ["Stahen0", "ortasikis"])
+        hashes = {IMPORTER.stahen_effects.RULE, IMPORTER.stahen_effects.ALT_STAGE}
+        out, report = IMPORTER.convert_psych_chart(source, collection="simpgirl", script_hashes=hashes)
+        self.assertEqual(report["gameplay"]["spaceHeal"], 0.1)
+        self.assertEqual(report["gameplay"]["drain"], [[0, 0.01, 0.1]])
+        self.assertEqual(out["song"]["camEvents"][-1], {"StrumTime": 230, "Target": 2})
+
+    def test_otherfloor_directional_camera_releases_during_silence(self):
+        data = {"song": "test", "bpm": 120, "format": "psych_v1", "notes": [
+            {"mustHitSection": False, "sectionNotes": [[150, 0, 0], [300, 6, 0], [355, 7, 0]]},
+            {"mustHitSection": True, "sectionNotes": [[2100, 0, 0]]}]}
+        out, _ = IMPORTER.convert_psych_chart(data, collection="otherfloor", script_hashes={IMPORTER.psych_shortpacks.MOVE_CAM})
+        turns = out["song"]["camEvents"]
+        self.assertEqual([t["StrumTime"] for t in turns], [0, 300, 355, 1355, 2000, 2100, 3100])
+        self.assertEqual(turns[1]["Position"], {"X": 0, "Y": -20})
+        self.assertEqual(turns[3], {"StrumTime": 1355, "Target": 0})
+
+    def test_shared_and_alternate_recordings_do_not_double_split_vocals(self):
+        pack = write_psych_pack(self.root)
+        for name in ["Voices.ogg", "Voiceswasted.ogg"]:
+            (pack / "songs/testsong" / name).write_bytes(b"alternate")
+        manifest = IMPORTER.convert_pack(pack, self.output, "test")
+        self.assertCountEqual([stem["role"] for stem in manifest["songs"][0]["audio"]],
+                              ["instrumental", "player-vocals", "opponent-vocals"])
+
+    def test_v1_lanes_keep_the_same_singer_when_the_camera_turns(self):
+        source = {"song": "x", "format": "psych_v1", "bpm": 120, "notes": [
+            {"mustHitSection": False, "sectionNotes": [[0, 0, 125, "Hey!"], [250, 7, 0, "alt2"]]},
+            {"mustHitSection": True, "sectionNotes": [[2000, 0, 125], [2500, 7, 0]]},
+            {"gfSection": True, "mustHitSection": False, "sectionNotes": [[4000, 5, 0, "GF Sing"]]},
+        ]}
+        before = copy.deepcopy(source)
+        for fmt in ("psych_v1", "psych_v1_convert"):
+            for data in ({**source, "format": fmt}, {"song": {**source, "format": fmt}}):
+                result, report = IMPORTER.convert_psych_chart(data)
+                self.assertEqual(rows(result), [[0, 4, 125, "Hey!"], [250, 3, 0, "alt2"],
+                                                [2000, 0, 125], [2500, 7, 0], [4000, 1, 0, "GF Sing"]])
+                self.assertNotIn("format", result["song"])
+                self.assertEqual(report["stats"]["opponentNotes"], 3)
+                self.assertEqual(report["stats"]["playerNotes"], 2)
+                self.assertEqual([t["Target"] for t in result["song"]["camEvents"]], [0, 1, 2])
+        self.assertEqual(source, before)
+        legacy, _ = IMPORTER.convert_psych_chart({"song": {**source, "format": "legacy"}})
+        self.assertEqual(rows(legacy)[0], [0, 0, 125, "Hey!"])
+
+    def test_oneshot_release_uses_only_gameoverse_and_merges_sibling_events(self):
+        root = self.root / "download"
+        mods = root / "bin" / "mods"
+        mods.mkdir(parents=True)
+        pack = mods / "GameOverse"
+        write_psych_pack(self.root).rename(pack)
+        data = pack / "data" / "game-guardians"
+        (pack / "data" / "testsong").rename(data)
+        (pack / "songs" / "testsong").rename(pack / "songs" / "game-guardians")
+        original = data / "testsong.json"
+        song = read_json(original)["song"]
+        song.update(song="game-guardians", format="psych_v1", events=[[0, [["Cam Speed", "0.8", ""]]]])
+        original.unlink()
+        (data / "game-guardians.json").write_text(json.dumps(song), encoding="utf-8")
+        (data / "metadata.json").write_text('{"songRating": 13}', encoding="utf-8")
+        (mods / "other").mkdir()
+        (mods / "other" / "demo.lua").write_text("ignored", encoding="utf-8")
+        strip = IMPORTER._write_png_rgba(4, 1, bytes([1, 2, 3, 255] * 2 + [0, 0, 20, 255] * 2))
+        (pack / "images" / "icons" / "icon-opp.png").write_bytes(strip)
+        manifest = IMPORTER.convert_pack(root, self.output, "gameoverse")
+        self.assertEqual(manifest["title"], "FNF x Gameoverse")
+        self.assertFalse(any("other/" in f["path"] for f in manifest["provenance"]["files"]))
+        track, = manifest["songs"]
+        self.assertEqual(track["title"], "Game Guardians")
+        self.assertEqual(track["iconWidth"], 150)
+        _, _, pixels = IMPORTER._read_png_rgba((self.output / manifest["icon"]).read_bytes())
+        self.assertIn(bytes([1, 2, 3, 255]), pixels)
+        self.assertNotIn(bytes([0, 0, 20, 255]), pixels)
+        diff, = track["difficulties"]
+        self.assertTrue((root / diff["source"]).is_file())
+        chart = read_json(self.output / diff["chart"])
+        self.assertEqual(chart["song"]["events"], [[0, [["Set Property", "camGame.cameraSpeed", 0.8]]],
+                                                   [1000, [["Play Animation", "hey", "bf"]]]])
+
+    def test_target_zero_holds_across_sections_and_tweens_use_the_current_bpm(self):
+        source = {"song": "pans", "bpm": 120, "notes": [
+            {"mustHitSection": True, "sectionBeats": 1},
+            {"mustHitSection": False, "sectionBeats": 1, "changeBPM": True, "bpm": 150},
+            {"mustHitSection": True, "sectionBeats": 1}, {"mustHitSection": False},
+        ], "events": [
+            [100, [["camera_target", "dad", "snap"]]], [1000, [["camera_target", "x", "1"]]],
+            [1200, [["camera tween", "600,580", "sineInOut,0.7,3"], ["Camera zoom with tween", "expoOut", "0.5,1,2"]]],
+            [2100, [["camera tween", "bf", "expoIn,1"], ["camera_target", "dad", "snap"]]],
+            [2200, [["camera_target", "all", "1.5"]]], [2300, [["camera_target", "u", "1"]]],
+        ]}
+        result, _ = IMPORTER.convert_psych_chart(source, stage_zoom=0.8)
+        cues = result["song"]["camEvents"]
+        self.assertEqual([(t["StrumTime"], t["Target"]) for t in cues],
+                         [(0, 1), (100, 0), (1000, 1), (1200, 2), (2100, 0), (2200, 2), (2300, 0)])
+        self.assertEqual((cues[3]["Duration"], cues[3]["Easing"], cues[3]["EasingDirection"]), (7, "Sine", "InOut"))
+        self.assertEqual(cues[4]["Easing"], "Instant")
+        self.assertIn(["Codename Camera Zoom", [True, 1.25, "camGame", 5, "expo", "Out", "direct", False], ""],
+                      dict(result["song"]["events"])[1200])
+
+    def test_bad_tweens_and_arbitrary_properties_stay_in_the_report(self):
+        source = {"song": "bad-data", "bpm": 120, "notes": [{}], "events": [[100, [
+            ["camera tween", "unknown", "expoIn,1"], ["Cam Speed", "NaN", ""],
+            ["Set Property", "arbitrary.path", "1"], ["Camera zoom with tween", "expoOut", "1,inf"],
+            ["ModchartBounce", "on", "on"],
+        ]]]}
+        chart, report = IMPORTER.convert_psych_chart(source)
+        self.assertEqual(chart["song"]["events"], [])
+        self.assertFalse(chart["pfnEvents"])
+        self.assertEqual(len(report["sourceEvents"]), 5)
+        self.assertTrue(all(e["status"] == "unsupported" for e in report["eventReport"]))
+
+    def test_bars_close_and_hud_returns_to_rest_across_a_tempo_change(self):
+        source = {"song": "bounce", "bpm": 120, "notes": [
+            {"sectionBeats": 1}, {"changeBPM": True, "bpm": 60},
+        ], "events": [[0, [["Cinematics", "1", ""], ["ModchartBounce", "on", "on"]]],
+                      [1500, [["ModchartBounce", "off", "off"], ["Cinematics", "", "2"]]]]}
+        result, _ = IMPORTER.convert_psych_chart(source)
+        effects = dict(result["song"]["events"])
+        self.assertIn(["Afternight Bars Underlay", 100 / 3, 0.5], effects[0])
+        self.assertIn(["Set Property", "camHUD.y", 15], effects[125])
+        self.assertIn(["Set Property", "camHUD.y", 15], effects[750])
+        self.assertIn(["Set Property", "camGame.y", 15], effects[125])
+        self.assertIn(["Set Property", "camGame.y", 15], effects[750])
+        self.assertIn(["Set Property", "camHUD.angle", 0], effects[1500])
+        self.assertIn(["Set Property", "camHUD.y", 0], effects[1500])
+        self.assertIn(["Set Property", "camGame.y", 0], effects[1500])
+        self.assertIn(["Afternight Bars Underlay", 0, 0.5], effects[1500])
+        self.assertIn(["Afternight HUD Fade", True, 0.25], effects[1500])
+        self.assertEqual(max(effects), 1500)
+
+    def test_song_callbacks_follow_steps_and_require_a_recognized_script(self):
+        source = {"song": "tempo", "bpm": 120, "notes": [
+            {"sectionBeats": 2}, {"changeBPM": True, "bpm": 150, "sectionBeats": 850},
+        ]}
+        unrelated, _ = IMPORTER.convert_psych_chart(source, script_hashes={"unknown"})
+        self.assertFalse(unrelated["song"]["events"])
+        game, _ = IMPORTER.convert_psych_chart(source, script_hashes={IMPORTER.GAMEOVERSE_EFFECTS_SHA256})
+        self.assertEqual(game["song"]["events"][-1], [225800, [["Afternight Fade Underlay", 0.1, 1]]])
+        pibby, _ = IMPORTER.convert_psych_chart(source, script_hashes={IMPORTER.PIBBY_EVENTS_SHA256})
+        shakes = [t for t, group in pibby["song"]["events"] if any(e[0] == "Screen Shake" for e in group)]
+        self.assertEqual(shakes, [246600, 253000, 260200, 265800])
+
+    def test_mesmerized_tilt_zoom_and_vertical_bounce_are_independent(self):
+        source = {"song": "chorus", "bpm": 120, "notes": [
+            {"sectionBeats": 1}, {"changeBPM": True, "bpm": 150},
+        ], "events": [
+            [0, [["HUD Bounce", "1", "2"], ["NewBounceHUD", "1", ""], ["CamBoomSpeed", "0.5", "1"]]],
+            [900, [["HUD Bounce", "", ""], ["CamBoomSpeed", "", ""]]],
+            [1300, [["NewBounceHUD", "", "2"]]],
+        ]}
+        hashes = {IMPORTER.CUSTOM_HANDLERS[k] for k in ("HUD Bounce", "NewBounceHUD", "CamBoomSpeed")}
+        chart, report = IMPORTER.convert_psych_chart(source, source, script_hashes=hashes)
+        effects = dict(chart["song"]["events"])
+        self.assertEqual(report["stats"]["events"], 6)
+        for ms, tilt, pulse in ((0, 4, 0.06), (500, -4, 0.02)):
+            self.assertIn(["Set Property", "camHUD.angle", tilt], effects[ms])
+            self.assertIn(["Add Camera Zoom", 0, pulse], effects[ms])
+            self.assertEqual(effects[ms].count(["Add Camera Zoom", 0.015, 0.03]), 1)
+        for ms, offset in ((250, -10), (500, 3), (700, -10), (1100, -10), (1300, 0)):
+            for prop in ("camHUD.y", "camGame.y"):
+                self.assertIn(["Set Property", prop, offset], effects[ms])
+        self.assertIn(["Set Property", "camHUD.angle", 0], effects[900])
+        self.assertFalse(any(e[0] == "Add Camera Zoom" for ms, g in effects.items() if ms >= 900 for e in g))
+        unknown, _ = IMPORTER.convert_psych_chart(source, script_hashes={"unrelated"})
+        self.assertEqual(unknown["song"]["events"], [])
+        self.assertEqual(len(unknown["pfnEvents"]), 6)
+
+    def test_miku_two_stage_zooms_credits_and_kaboom_cleanup(self):
+        source = {"song": "miku", "bpm": 165, "notes": [{}], "events": [
+            [0, [["Cam Zoom Tween", "1.05", "0.3"], ["Kaboom", "1", "3"], ["IntroMusic", "Composer", ""]]],
+            [500, [["Cam Zoom Tween", "0.8", "0.4"]]], [1000, [["Kaboom", "0", "0"]]],
+            [5000, [["Camera Switch", "4", "off"]]],
+        ]}
+        hashes = {IMPORTER.CUSTOM_HANDLERS[k] for k in ("Cam Zoom Tween", "Kaboom", "IntroMusic")}
+        result, _ = IMPORTER.convert_psych_chart(source, stage_zoom=0.8,
+                                                  script_hashes=hashes | {IMPORTER.MIKU_SWITCH_SHA256})
+        groups = dict(result["song"]["events"])
+        self.assertIn(["Afternight Subtitles", "Composer", ""], groups[0])
+        self.assertEqual(groups[3000], [["Afternight Subtitles", "", ""]])
+        self.assertEqual(groups[0][0][1], [True, 1.3125, "camGame", 3.3, "quad", "InOut", "direct", False])
+        self.assertEqual(groups[500][0][1][1], 1)
+        self.assertIn(["Set Property", "camGame.y", -18], groups[181.818])
+        self.assertEqual({tuple(e) for e in groups[1000]}, {
+            ("Set Property", f"{camera}.{axis}", 0) for camera in ("camHUD", "camGame") for axis in ("x", "y", "angle")})
+        self.assertEqual(groups[5000], [["Afternight Fade Underlay", 4, 1], ["Afternight Game Fade", False, 4]])
+
+    def test_nocturnal_swings_do_not_change_section_ownership(self):
+        source = {"song": "nocturnal", "bpm": 120, "notes": [{"mustHitSection": True}], "events": [
+            [0, [["CamSwing", "on", ""], ["BlackScreen", "on", "1"]]],
+            [500, [["CamSwing", "off", ""], ["BlackScreen", "off", "0"], ["Screamers", "on", ""]]],
+            [1000, [["CharSwing", "on", ""]]], [2000, [["CharSwing", "off", ""], ["Screamers", "off", ""]]],
+        ]}
+        hashes = {IMPORTER.CUSTOM_HANDLERS[k] for k in ("CamSwing", "CharSwing", "BlackScreen", "Screamers")}
+        result, report = IMPORTER.convert_psych_chart(source, script_hashes=hashes)
+        self.assertEqual(result["song"]["camEvents"], [{"StrumTime": 0, "Target": 1}])
+        groups = dict(result["song"]["events"])
+        for ms, angle in ((0, 0.841), (500, 0), (1000, -5), (1500, 5), (2000, 0)):
+            self.assertIn(["Set Property", "camGame.angle", angle], groups[ms])
+        self.assertIn(["Afternight Fade Underlay", 1, 1], groups[0])
+        self.assertIn(["Afternight Fade Underlay", 0, 0], groups[500])
+        self.assertEqual([(cue["time"], cue["end"]) for cue in report["mediaCues"]],
+                         [(500, 1000), (1000, 1500), (1500, 2000)])
+
+    def test_shared_bars_and_sound_cues_require_the_reviewed_handlers(self):
+        source = {"song": "test", "bpm": 190, "notes": [{}], "events": [
+            [0, [["Cinematics (With HUD)", "5", "90"], ["CInematics (with HUD)", "1", "90"]]],
+            [1000, [["Play Sound", "intro3", "0.5"], ["Play Sound", "../other", "1"]]],
+        ]}
+        hashes = {IMPORTER.CUSTOM_HANDLERS["Cinematics (With HUD)"], IMPORTER.MEDIA_HANDLERS["Play Sound"]}
+        chart, report = IMPORTER.convert_psych_chart(source, source, script_hashes=hashes)
+        self.assertEqual(chart["song"]["events"], [[0, [["Afternight Bars Underlay", 25, 5]]]])
+        self.assertEqual(report["mediaCues"], [{"time": 1000, "name": "Play Sound", "volume": 0.5,
+                                                 "source": "sounds/intro3.ogg"}])
+        self.assertEqual(len(report["duplicates"]["crossFileCopies"]), 4)
+        self.assertEqual(len(chart["pfnEvents"]), 2)
+
+    def test_miku_file_names_alone_do_not_allow_missing_vocals(self):
+        pack = write_psych_pack(self.root)
+        name = "Stalker-a-Idol-miku-mix"
+        (pack / "data" / "testsong").rename(pack / "data" / name)
+        (pack / "songs" / "testsong").rename(pack / "songs" / name)
+        (pack / "data" / name / "testsong.json").rename(pack / "data" / name / f"{name}-hard.json")
+        for path in (pack / "songs" / name).glob("Voices*"):
+            path.unlink()
+        (pack / "images" / "icons" / "icon-opp.png").write_bytes(IMPORTER._write_png_rgba(1, 1, bytes(4)))
+        with self.assertRaisesRegex(ImportValidationError, "no vocal stems"):
+            IMPORTER.convert_pack(pack, self.output, "fixture")
+        self.assertFalse(self.output.exists())
+
     def test_psych_chart_bpm_change_and_events(self):
         chart = {"song": {"song": "x", "bpm": 120, "speed": 2,
                           "notes": [
@@ -507,13 +853,86 @@ class PsychPackTests(unittest.TestCase):
                                "sectionNotes": [[2000, 1, 0]]},
                           ], "events": []}}
         result, report = IMPORTER.convert_psych_chart(
-            chart, {"song": {"events": [[500, [["Play Animation", "bf", "hey"]]]]}}, song_id="x")
+            chart, {"song": {"events": [[500, [["Play Animation", "hey", "bf"]]]]}}, song_id="x")
         self.assertEqual(result["bpmChanges"], [{"startTime": 2000.0, "bpm": 60}])
         self.assertEqual(result["song"]["notes"][0]["sectionBeats"], 4.0)
         self.assertNotIn("lengthInSteps", result["song"]["notes"][0])
-        self.assertEqual(result["pfnEvents"], [{"time": 500, "name": "Play Animation", "params": ["bf", "hey"]}])
+        self.assertEqual(result["song"]["events"], [[500, [["Play Animation", "hey", "bf"]]]])
+        self.assertEqual(result["song"]["camEvents"], [{"StrumTime": 0, "Target": 0}, {"StrumTime": 2000, "Target": 1}])
+        self.assertEqual(result["pfnEvents"], [])
         self.assertEqual(report["stats"]["opponentNotes"], 1)
         self.assertEqual(report["stats"]["playerNotes"], 1)
+
+    def test_turns_follow_short_and_empty_sections_through_tempo_changes(self):
+        source = {"song": {"bpm": 120, "notes": [
+            {"lengthInSteps": 8, "mustHitSection": True, "changeBPM": True, "bpm": 150},
+            {"sectionBeats": 1, "mustHitSection": True},
+            {"sectionBeats": 2, "gfSection": True, "mustHitSection": True, "changeBPM": True, "bpm": 60},
+            {"sectionBeats": 1.5, "gfSection": True},
+            {"sectionBeats": 2, "mustHitSection": False, "sectionNotes": [[4800, 1, 0]]},
+        ]}}
+        result, _ = IMPORTER.convert_psych_chart(source)
+        self.assertEqual(result["song"]["camEvents"], [
+            {"StrumTime": 0, "Target": 1}, {"StrumTime": 1200, "Target": 2},
+            {"StrumTime": 4700, "Target": 0},
+        ])
+        self.assertEqual(rows(result), [[4800, 1, 0]])
+        fixed, _ = IMPORTER.convert_psych_chart(source, fixed_center=True)
+        self.assertEqual(fixed["song"]["camEvents"], [{"StrumTime": 0, "Target": 2}])
+
+    def test_camera_holds_track_the_current_section_and_release_on_the_boundary(self):
+        source = {"song": {"bpm": 120, "notes": [
+            {"mustHitSection": side, "sectionBeats": 2} for side in (True, False, True, False, True, False)
+        ], "events": [
+            [500, [["Duet Cam", "0.6", ""]]], [1000, [["Duet Cam", "0.5", "keep"]]],
+            [1500, [["Duet Cam", "", ""]]], [2000, [["Cam Both", "2", ""]]],
+            [4400, [["Camera Follow Pos", "640", "360"]]], [5000, [["Camera Follow Pos", "", ""]]],
+        ]}}
+        result, _ = IMPORTER.convert_psych_chart(source, stage_zoom=0.5)
+        turns = [(cue["StrumTime"], cue["Target"]) for cue in result["song"]["camEvents"]]
+        self.assertEqual(turns, [(0, 1), (500, 2), (1500, 0), (2000, 2), (4000, 1), (4400, 2), (5000, 0)])
+        self.assertEqual(result["song"]["events"], [[500, [["Set Camera Zoom", 1.2, 0]]],
+                                                    [1000, [["Set Camera Zoom", 1, 0]]],
+                                                    [1500, [["Set Camera Zoom", 1, 0]]]])
+        self.assertFalse(result["pfnEvents"])
+
+    def test_merge_cross_file_copies_but_keep_stacks_legacy_events_and_distinct_targets(self):
+        pulse = ["Add Camera Zoom", "0.02", "0.04"]
+        source = {"song": {"bpm": 120, "notes": [
+            {"sectionNotes": [[0, 1, 50], [50, -1, "Screen Shake", "0.2, 0.01", "0.1, 0.03"]]},
+        ], "events": [[100, [pulse, pulse, ["Set Cam Zoom", "0.7", "6"], ["Play Animation", "hey", "1"]]]]}}
+        external = {"events": [[100, [pulse, ["Play Animation", "hey", "0"], ["Set Cam Zoom", "0.7", "6"],
+                                      ["", "", ""], ["Frenemy Song Credit", "true", ""]]]]}
+        result, report = IMPORTER.convert_psych_chart(source, external, stage_zoom=0.5)
+        self.assertEqual(rows(result), [[0, 1, 50]])
+        self.assertEqual(result["song"]["events"], [
+            [50, [["Screen Shake", "0.2, 0.01", "0.1, 0.03"]]],
+            [100, [pulse, pulse, ["Set Camera Zoom", 1.4, 6], ["Play Animation", "hey", "bf"],
+                   ["Play Animation", "hey", "dad"]]],
+        ])
+        self.assertEqual(result["pfnEvents"], [{"time": 100, "name": "Frenemy Song Credit", "params": ["true", ""]}])
+        self.assertEqual(len(report["duplicates"]["crossFileCopies"]), 2)
+        self.assertEqual(len(report["sourceEvents"]), 10)
+        self.assertEqual(report["stats"]["nativeEffects"], 6)
+
+    def test_variant_uses_its_declared_recording_and_event_file(self):
+        pack = write_psych_pack(self.root)
+        alternate = read_json(pack / "data" / "testsong" / "testsong.json")
+        alternate["song"].update(song="Other Mix", bpm=175)
+        (pack / "data" / "testsong" / "testsong-raffi.json").write_text(json.dumps(alternate), encoding="utf-8")
+        (pack / "data" / "other-mix").mkdir()
+        (pack / "data" / "other-mix" / "events.json").write_text(json.dumps(
+            {"events": [[3200, [["Add Camera Zoom", "0.02", "0.05"]]]]}), encoding="utf-8")
+        (pack / "songs" / "other-mix").mkdir()
+        for stem in ("Inst.ogg", "Voices.ogg"):
+            (pack / "songs" / "other-mix" / stem).write_bytes(b"alternate recording")
+        manifest = IMPORTER.convert_pack(pack, self.output, "psychfixture")
+        base, variant = manifest["songs"][0]["difficulties"]
+        self.assertEqual(base["audio"][0]["path"], "Audio/testsong/Inst.ogg")
+        self.assertEqual([a["path"] for a in variant["audio"]], ["Audio/other-mix/Inst.ogg", "Audio/other-mix/Voices.ogg"])
+        self.assertEqual(read_json(self.output / variant["chart"])["song"]["events"],
+                         [[3200, [["Add Camera Zoom", "0.02", "0.05"]]]])
+        self.assertEqual(read_json(self.output / base["chart"])["song"]["events"][0][0], 1000)
 
     def test_psych_pack_conversion(self):
         pack = write_psych_pack(self.root)
@@ -525,7 +944,7 @@ class PsychPackTests(unittest.TestCase):
         self.assertEqual(song["id"], "testsong")
         self.assertEqual(song["icon"], "icon-opp")
         self.assertEqual(song["iconPath"], "Assets/Icons/opp.png")
-        self.assertEqual(manifest["characterIcons"]["opp"], "icon-opp")
+        self.assertEqual(manifest["characterIcons"]["opp"], "opp")
         difficulty = song["difficulties"][0]
         self.assertEqual(difficulty["id"], "normal")
         audio = {item["name"]: item["role"] for item in difficulty["audio"]}
@@ -533,7 +952,8 @@ class PsychPackTests(unittest.TestCase):
                                  "Voices-Opponent": "opponent-vocals"})
         converted = read_json(self.output / difficulty["chart"])
         self.assertEqual(converted["bpmChanges"], [{"startTime": 2000.0, "bpm": 60}])
-        self.assertEqual(converted["pfnEvents"][0]["name"], "Play Animation")
+        self.assertEqual(converted["song"]["events"], [[1000, [["Play Animation", "hey", "bf"]]]])
+        self.assertEqual(converted["pfnEvents"], [])
         self.assertEqual(len(manifest["scripts"]), 1)
         self.assertEqual(manifest["scripts"][0]["status"], "not-executed")
         self.assertFalse(list(self.output.rglob("*.lua")))
@@ -572,8 +992,17 @@ class SuppliedPackTests(unittest.TestCase):
                     for line in source["strumLines"][:2] for item in line["notes"]
                 ], key=lambda row: (row[0], row[1]))
                 self.assertEqual(rows(converted), expected_rows)
-                self.assertEqual(converted["pfnEvents"], sorted(source["events"], key=lambda event: event["time"]))
-                self.assertEqual(converted["song"]["camEvents"], [])
+                self.assertEqual(converted["pfnEvents"], sorted(
+                    [event for event in source["events"] if event["name"] == "HScript Call"],
+                    key=lambda event: event["time"]))
+                turns = converted["song"]["camEvents"]
+                self.assertEqual(turns[0]["StrumTime"], 0)
+                self.assertTrue(all(a["StrumTime"] < b["StrumTime"] and a["Target"] != b["Target"]
+                                    for a, b in zip(turns, turns[1:])))
+                for event in source["events"]:
+                    if event["name"] == "Camera Movement":
+                        active = next(cue for cue in reversed(turns) if cue["StrumTime"] <= event["time"])
+                        self.assertEqual(active["Target"], event["params"][0])
                 self.assertLess(difficulty["stats"]["durationMs"], 1000000)
                 self.assertGreater(difficulty["stats"]["durationMs"], difficulty["stats"]["lastSustainEndMs"])
 
@@ -584,15 +1013,19 @@ class SuppliedPackTests(unittest.TestCase):
         self.assertEqual(brother["bpm"], 185)
         self.assertEqual(chart_data["song"]["bpm"], 185)
         self.assertEqual(chart_data["bpmChanges"], [{"startTime": 0, "bpm": 185}])
-        scroll = [event for event in chart_data["pfnEvents"] if event["name"] == "Scroll Speed Change"]
-        self.assertAlmostEqual(scroll[0]["time"] / (60000 / 185), 287)
-        self.assertAlmostEqual(scroll[1]["time"] / (60000 / 185), 415)
+        scroll = [time for time, group in chart_data["song"]["events"] if group[0][0] == "Codename Scroll Speed Change"]
+        self.assertAlmostEqual(scroll[0] / (60000 / 185), 287)
+        self.assertAlmostEqual(scroll[1] / (60000 / 185), 415)
         firebrand = read_json(self.output / self.songs["firebrand"]["difficulties"][0]["chart"])
         self.assertEqual(firebrand["song"]["bpm"], 150)
         self.assertEqual(firebrand["bpmChanges"], [{"startTime": 76800, "bpm": 123}])
         first, second = firebrand["song"]["notes"]
         self.assertAlmostEqual(first["sectionBeats"] * (60000 / 150), 76800)
         self.assertEqual(second["bpm"], 123)
+        for cue in firebrand["song"]["camEvents"]:
+            bpm = 150 if cue["StrumTime"] < 76800 else 123
+            self.assertAlmostEqual(cue["Duration"] * 15000 / bpm, 1000)
+            self.assertEqual(cue["Easing"], "Linear")
 
     def test_real_split_voices_and_known_callbacks_are_reported_for_runtime_ports(self):
         for song_id, opponent_name in (("backrooms", "Voices-opp"), ("funk101", "Voices-senpai"), ("oh-brother", "Voices-bro")):
@@ -600,16 +1033,16 @@ class SuppliedPackTests(unittest.TestCase):
             self.assertEqual(audio["Voices-bf"], "player-vocals")
             self.assertEqual(audio[opponent_name], "opponent-vocals")
         events = {entry["name"]: entry for entry in self.songs["firebrand"]["difficulties"][0]["eventReport"]}
-        self.assertEqual(events["HScript Call"]["status"], "supported-port")
+        self.assertEqual(events["HScript Call"]["status"], "counted-noop")
         self.assertEqual({call["name"] for call in events["HScript Call"]["calls"]}, {"beatSwitch", "tankShoot"})
         self.assertEqual(len(self.manifest["scripts"]), 31)
         self.assertEqual(self.manifest["title"], "Gumballs")
         self.assertTrue(all(item["status"] == "not-executed" for item in self.manifest["scripts"]))
 
     def test_all_real_event_families_are_preserved_and_classified(self):
-        expected = {"Camera Movement": "supported-port", "Camera Modulo Change": "supported-port",
-                    "Play Animation": "supported-port", "Scroll Speed Change": "supported-port",
-                    "BPM Change": "native", "HScript Call": "supported-port"}
+        expected = {"Camera Movement": "native", "Camera Modulo Change": "native",
+                    "Play Animation": "native", "Scroll Speed Change": "native",
+                    "BPM Change": "native", "HScript Call": "counted-noop"}
         found = {}
         for song in self.manifest["songs"]:
             for event in song["difficulties"][0]["eventReport"]:
@@ -622,6 +1055,8 @@ class SuppliedPackTests(unittest.TestCase):
         memory = next(row for row in report["charts"] if row["song"] == "memory-card")
         self.assertTrue(memory["duplicates"]["exactEvents"])
         self.assertEqual(sum(entry["count"] for entry in memory["eventReport"]), 78)
+        self.assertEqual(len(memory["sourceEvents"]), 78)
+        self.assertEqual(memory["stats"]["cameraCues"], 39)
 
 
 if __name__ == "__main__":

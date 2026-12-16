@@ -59,10 +59,11 @@ local getgcFn: any = ex("getgc")
 local getsenvFn: any = ex("getsenv")
 local getrawmetatableFn: any = ex("getrawmetatable")
 local newcclosureFn: any = ex("newcclosure")
+local getobjectsFn: any = ex("getobjects")
 local globalRequire: any = require
 
 local M: any = {
-	VERSION = "1.0.0",
+	VERSION = "1.3.2",
 	playing = false,
 	lastReport = nil,
 	_basePath = DEFAULT_BASE_PATH,
@@ -78,6 +79,8 @@ local M: any = {
 
 local activeCtx: any = nil
 local manifestCache: any = nil
+local stageIndexCache: any = nil
+local stageTemplateCache: { [string]: any } = {}
 local suppressSelectorReopen = false
 local reopenSoloSelector: any = nil
 
@@ -574,6 +577,270 @@ local function loadLocalContent(basePath: string, rel: any): any
 	return isContent and content or nil
 end
 
+-- Custom 3D stage maps: index resolution and model loading. Everything here
+-- fails soft: a missing map or cue never blocks the song itself.
+local function siblingStageMapsPath(basePath: string): string
+	local parent = string.match(basePath, "^(.*)/[^/]+$")
+	if parent ~= nil and parent ~= "" then
+		return parent .. "/StageMaps"
+	end
+	return "StageMaps"
+end
+
+local function loadStageIndex(stageMapsPath: string): any
+	if stageIndexCache ~= nil and stageIndexCache.path == stageMapsPath then
+		return stageIndexCache.data
+	end
+	local okRead, text = readWorkspaceText(joinPath(stageMapsPath, "index.json"))
+	if not okRead then
+		return nil
+	end
+	local okDec, decoded = decodeJson(text)
+	if not okDec or type(decoded) ~= "table" then
+		return nil
+	end
+	stageIndexCache = { path = stageMapsPath, data = decoded }
+	return decoded
+end
+
+local function mapNameOk(value: any): string?
+	if type(value) == "string" and string.match(value, "^[%w_%-]+$") ~= nil then
+		return value
+	end
+	return nil
+end
+
+-- Resolves the opening room and any mid-song swaps from index.json. Entries
+-- carrying pack/song/difficulty ids are matched exactly; older indexes fall
+-- back to display names. Conflicting rows are rejected as ambiguous.
+local function resolveStageMap(manifest: any, song: any, diffEntry: any, stageMapsPath: string): (string?, any, string?)
+	local index = loadStageIndex(stageMapsPath)
+	if index == nil then
+		return nil, nil, "no-index"
+	end
+	local packId = string.lower(tostring(rawget(manifest, "id") or ""))
+	local songId = string.lower(tostring(rawget(song, "id") or ""))
+	local diffId = string.lower(tostring(rawget(diffEntry, "id") or ""))
+	local exactIds = packId ~= "" and songId ~= "" and diffId ~= ""
+	local packName = string.lower(tostring(rawget(manifest, "title") or ""))
+	local songNames: { [string]: boolean } = {}
+	for _, v in ipairs({ rawget(song, "title"), rawget(song, "id"), rawget(song, "sourceName") }) do
+		if type(v) == "string" and v ~= "" then
+			songNames[string.lower(v)] = true
+		end
+	end
+	local diffNames: { [string]: boolean } = {}
+	for _, v in ipairs({ rawget(diffEntry, "name"), rawget(diffEntry, "id") }) do
+		if type(v) == "string" and v ~= "" then
+			diffNames[string.lower(v)] = true
+		end
+	end
+	local plans: { [string]: any } = {}
+	for _, entry in ipairs(index) do
+		if type(entry) ~= "table" then
+			continue
+		end
+		local matched = false
+		if exactIds and rawget(entry, "packId") ~= nil then
+			matched = string.lower(tostring(rawget(entry, "packId"))) == packId
+				and string.lower(tostring(rawget(entry, "songId"))) == songId
+				and string.lower(tostring(rawget(entry, "difficultyId"))) == diffId
+		else
+			local ePack = string.lower(tostring(rawget(entry, "pack") or ""))
+			local eSong = string.lower(tostring(rawget(entry, "song") or ""))
+			local eDiff = string.lower(tostring(rawget(entry, "difficulty") or ""))
+			matched = (packName == "" or ePack == packName) and songNames[eSong] and diffNames[eDiff]
+		end
+		if not matched then
+			continue
+		end
+		local map = mapNameOk(rawget(entry, "map"))
+		if map == nil then
+			continue
+		end
+		local changes: { any } = {}
+		local valid = true
+		local rawChanges = rawget(entry, "changes")
+		if type(rawChanges) == "table" then
+			for _, change in ipairs(rawChanges) do
+				local when = type(change) == "table" and tonumber(rawget(change, "time")) or nil
+				local target = type(change) == "table" and mapNameOk(rawget(change, "map")) or nil
+				if when == nil or target == nil then
+					valid = false
+					break
+				end
+				table.insert(changes, { t = when, map = target })
+			end
+		end
+		if not valid then
+			continue
+		end
+		table.sort(changes, function(a: any, b: any)
+			return a.t < b.t
+		end)
+		local key = map
+		for _, change in ipairs(changes) do
+			key ..= string.format("|%.3f:%s", change.t, change.map)
+		end
+		if plans[key] == nil then
+			plans[key] = { map = map, changes = changes }
+		end
+	end
+	local only: any = nil
+	local count = 0
+	for _, plan in pairs(plans) do
+		only = plan
+		count += 1
+	end
+	if count == 1 then
+		return only.map, only.changes, nil
+	elseif count > 1 then
+		return nil, nil, "ambiguous"
+	end
+	return nil, nil, "no-match"
+end
+
+local function resolveStageScene(diffEntry: any): any
+	local scene = rawget(diffEntry, "scene")
+	if type(scene) ~= "table" then
+		return nil
+	end
+	local cues: { any } = {}
+	local prerollMax = 0
+	local rawCues = rawget(scene, "cues")
+	if type(rawCues) == "table" then
+		for _, cue in ipairs(rawCues) do
+			if type(cue) == "table" then
+				local kind = rawget(cue, "kind")
+				local t0 = tonumber(rawget(cue, "time"))
+				local t1 = tonumber(rawget(cue, "end"))
+				if (kind == "image" or kind == "video") and t0 ~= nil and t1 ~= nil and t1 > t0 and isSafeRel(rawget(cue, "path")) then
+					local preRoll = rawget(cue, "preRoll") == true
+					local rect: any = nil
+					local rawRect = rawget(cue, "rect")
+					if type(rawRect) == "table" then
+						local r1, r2, r3, r4 = tonumber(rawRect[1]), tonumber(rawRect[2]), tonumber(rawRect[3]), tonumber(rawRect[4])
+						if r1 and r2 and r3 and r4 and r3 > 0 and r4 > 0 then
+							rect = { r1, r2, r3, r4 }
+						end
+					end
+					table.insert(cues, {
+						t0 = t0,
+						t1 = t1,
+						kind = kind,
+						path = rawget(cue, "path"),
+						preRoll = preRoll,
+						titleCard = rawget(cue, "titleCard") == true,
+						loop = rawget(cue, "loop") == true,
+						rate = tonumber(rawget(cue, "rate")) or 1,
+						rect = rect,
+						stretch = rawget(cue, "stretch") == true,
+						opacity = tonumber(rawget(cue, "opacity")) or 1,
+						fadeIn = tonumber(rawget(cue, "fadeIn")),
+						fadeOut = tonumber(rawget(cue, "fadeOut")),
+						ending = rawget(cue, "ending"),
+					})
+					if preRoll then
+						prerollMax = math.max(prerollMax, t1 - t0)
+					end
+				end
+			end
+		end
+	end
+	table.sort(cues, function(a: any, b: any)
+		return a.t0 < b.t0
+	end)
+	return { cues = cues, prerollMax = prerollMax }
+end
+
+local function resolveStageForPlay(modRecord: any, manifest: any, song: any, diffEntry: any): any
+	local stageMapsPath = (modRecord ~= nil and modRecord.stageMapsPath) or siblingStageMapsPath(DEFAULT_BASE_PATH)
+	local scene = resolveStageScene(diffEntry)
+	local mapName, mapChanges, mapErr = resolveStageMap(manifest, song, diffEntry, stageMapsPath)
+	return {
+		stageMapsPath = stageMapsPath,
+		mapName = mapName,
+		changes = mapChanges or {},
+		mapErr = mapErr,
+		cues = scene ~= nil and scene.cues or {},
+		prerollMax = scene ~= nil and scene.prerollMax or 0,
+		hasScene = scene ~= nil,
+	}
+end
+
+local function tryLoadObjects(fn: any, arg: any): any
+	if type(fn) ~= "function" then
+		return nil
+	end
+	local ok, res = pcall(fn, arg)
+	if ok and type(res) == "table" and res[1] ~= nil then
+		return res[1]
+	end
+	return nil
+end
+
+local function loadStageTemplate(mapName: string, stageMapsPath: string): any
+	local cached = stageTemplateCache[mapName]
+	if cached ~= nil then
+		return cached
+	end
+	local path = joinPath(stageMapsPath, mapName .. ".rbxmx")
+	local okRead, text = readWorkspaceText(path)
+	if not okRead or #text > 250000 or string.sub(text, 1, 7) ~= "<roblox" then
+		return nil
+	end
+	if type(getcustomassetFn) ~= "function" then
+		return nil
+	end
+	local okUri, uri = pcall(getcustomassetFn, path)
+	if not okUri or type(uri) ~= "string" or uri == "" then
+		return nil
+	end
+	local model = tryLoadObjects(function(u: any)
+		return game:GetObjects(u)
+	end, uri)
+	if model == nil then
+		model = tryLoadObjects(getobjectsFn, uri)
+	end
+	if model == nil then
+		model = tryLoadObjects(getobjectsFn, path)
+	end
+	if model == nil or not model:IsA("Model") then
+		if model ~= nil then
+			pcall(function()
+				model:Destroy()
+			end)
+		end
+		return nil
+	end
+	-- Backdrop decals reference Studio-local content; point them at the
+	-- packaged PNG instead (pattern proven for countdown/icon assets).
+	local decal = model:FindFirstChild("StageArt", true)
+	if decal ~= nil and decal:IsA("Decal") then
+		local tex = ""
+		pcall(function()
+			tex = decal.Texture
+		end)
+		if string.sub(tex, 1, 38) == "rbxasset://textures/PFNStageRehearsal/" then
+			local okPng, pngUri = pcall(getcustomassetFn, joinPath(stageMapsPath, mapName .. ".png"))
+			if okPng and type(pngUri) == "string" and pngUri ~= "" then
+				pcall(function()
+					decal.Texture = pngUri
+				end)
+			end
+		end
+	end
+	local count = 0
+	for _ in pairs(stageTemplateCache) do
+		count += 1
+	end
+	if count >= 12 then
+		table.clear(stageTemplateCache)
+	end
+	stageTemplateCache[mapName] = model
+	return model
+end
+
 local function loadCategoryIcon(basePath: string, manifest: any): any
 	return loadLocalContent(basePath, rawget(manifest, "icon"))
 end
@@ -612,6 +879,464 @@ local function opponentIconMeta(basePath: string, song: any, diffEntry: any, bot
 		Facing = botSide == "L" and "L" or "R",
 		FlipAutomatically = true,
 	}
+end
+
+local function displayName(value: any, fallback: string): string
+	local text = if type(value) == "string" then value:gsub("%s+", " "):match("^%s*(.-)%s*$") else nil
+	return if text and text ~= "" then text else fallback
+end
+
+local function soloSongText(mod: string, song: string, difficulty: string, rich: boolean): string
+	difficulty = displayName(difficulty, "Normal")
+	if not rich then
+		return `{mod} - {song} ({difficulty})`
+	end
+	local function color(text: string, hex: string): string
+		local escaped = text:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+		return `<font color="{hex}">{escaped}</font>`
+	end
+	local colors: { [string]: string } = { easy = "#A6F0AE", hard = "#FF958C" }
+	local diffColor = colors[difficulty:lower()] or "#FFE094"
+	return '<stroke color="#000000" joins="round" thickness="2" transparency="0.25">'
+		.. color(mod, "#80C8FF")
+		.. " - "
+		.. color(song, "#80C8FF")
+		.. " ("
+		.. color(difficulty, diffColor)
+		.. ")</stroke>"
+end
+
+local function soloStats(stage: Instance): Instance?
+	local node: Instance? = stage
+	for _, name in { "Internals", "Hologram", "Front", "Background", "Stats" } do
+		node = if node then node:FindFirstChild(name) else nil
+	end
+	return node
+end
+
+local function restoreSoloBoard(ctx: any)
+	ctx.refreshSolo = nil
+	ctx.soloRigs = nil
+	ctx.opponentThumb = nil
+	for _, change in ctx.boardChanges or {} do
+		-- A later match may already have replaced this label or portrait.
+		if change.shown and change.object.Parent and change.object[change.key] == change.shown then
+			change.object[change.key] = change.before
+		end
+	end
+	ctx.boardChanges = nil
+end
+
+local function showSoloBoard(ctx: any, stats: Instance?)
+	local rep = ctx.rep
+	local title = stats and stats:FindFirstChild("Song")
+	if not title or not title:IsA("TextLabel") then
+		rep.soloBoard = "unavailable"
+		return
+	end
+	local changes = ctx.boardChanges
+	local change = changes.title
+	if not change or change.object ~= title then
+		change = {
+			object = title,
+			key = "Text",
+			before = title.Text,
+			shown = soloSongText(rep.modTitle, rep.songName, rep.difficulty, title.RichText),
+		}
+		changes.title = change
+	end
+	-- The lobby can repaint its original title during the countdown.
+	if title.Text == change.before then
+		title.Text = change.shown
+	elseif title.Text ~= change.shown then
+		rep.soloBoard = "replaced"
+		return
+	end
+	rep.soloBoard = "shown"
+	local side = stats and stats:FindFirstChild(if ctx.soloSide == "L" then "Right" else "Left")
+	local image = side and side:FindFirstChild("User")
+	if not image or not image:IsA("ImageLabel") then
+		return
+	end
+	local portrait = changes.portrait
+	if not portrait or portrait.object ~= image then
+		portrait = { object = image, key = "Image", before = image.Image }
+		changes.portrait = portrait
+	end
+	if ctx.opponentThumb and (image.Image == portrait.before or image.Image == portrait.shown) then
+		if image.Image ~= ctx.opponentThumb then
+			image.Image = ctx.opponentThumb
+		end
+		portrait.shown = ctx.opponentThumb
+		rep.avatars.opponent.portrait = true
+	end
+end
+
+local function avatarChoice(players: Players, value: any, kind: any): (string, number?)
+	local text = displayName(tostring(value or ""), "")
+	if text == "" or tonumber(text) == 0 then
+		return "default", nil
+	end
+	if kind == "Username" then
+		local ok, id = pcall(function()
+			return players:GetUserIdFromNameAsync((text:gsub("^@", "")))
+		end)
+		return "Username", if ok then id else nil
+	end
+	local id = tonumber(text)
+	if not id or not text:match("^%d+$") or id > 9007199254740991 then
+		return "invalid", nil
+	end
+	if kind == "Outfit ID" then
+		return "Outfit ID", id
+	elseif kind == nil or kind == "" or kind == "User ID" then
+		return "User ID", id
+	end
+	return "invalid", nil
+end
+
+local function hasClothing(rig: Model, expected: HumanoidDescription?): boolean
+	local function isTexture(value: string): boolean
+		return value ~= "" and value ~= "0" and value ~= "rbxassetid://0" and not value:match("[?&]id=0$")
+	end
+	local shirt = rig:FindFirstChildOfClass("Shirt")
+	local pants = rig:FindFirstChildOfClass("Pants")
+	local graphic = rig:FindFirstChildOfClass("ShirtGraphic")
+	local top = shirt ~= nil and isTexture(shirt.ShirtTemplate)
+	local bottom = pants ~= nil and isTexture(pants.PantsTemplate)
+	local printShirt = graphic ~= nil and isTexture(graphic.Graphic)
+	if not expected then
+		return top or bottom or printShirt
+	end
+	if expected.Shirt > 0 or expected.Pants > 0 or expected.GraphicTShirt > 0 then
+		return (expected.Shirt == 0 or top)
+			and (expected.Pants == 0 or bottom)
+			and (expected.GraphicTShirt == 0 or printShirt)
+	end
+	-- An empty accessory or an invisible animation prop can exist on a blank dummy.
+	if #expected:GetAccessories(true) > 0 then
+		for _, child in rig:GetChildren() do
+			if child:IsA("Accessory") then
+				local handle = child:FindFirstChild("Handle")
+				if
+					handle
+					and handle:IsA("BasePart")
+					and handle.Transparency < 1
+					and handle.LocalTransparencyModifier < 1
+				then
+					return true
+				end
+			end
+		end
+		return false
+	end
+	return true
+end
+
+local function matchAppearance(description: HumanoidDescription?): HumanoidDescription?
+	if
+		description
+		and (
+			description.Shirt > 0
+			or description.Pants > 0
+			or description.GraphicTShirt > 0
+			or #description:GetAccessories(true) > 0
+		)
+	then
+		return description:Clone()
+	end
+	return nil
+end
+
+local function soloPlaying(ctx: any): boolean
+	local globals = ctx.refs.globals
+	local state = ctx.refs.state or globals
+	return ctx.alive
+		and ctx.phase == "playing"
+		and state.inSong == true
+		and globals.inSong ~= false
+		and globals.getStage() == ctx.soloStage
+end
+
+local function charactersHidden(ctx: any): boolean
+	local settings = ctx.refs.globals.Settings
+	return (settings ~= nil and settings.HideCharacters == true)
+		or (ctx.dataTable ~= nil and ctx.dataTable.HideCharacters == true)
+end
+
+local function dressSoloBot(ctx: any, job: any, role: string, value: any, kind: any)
+	local result = job.result
+	local players = game:GetService("Players")
+	local globals = ctx.refs.globals
+	local actor, base, rig = job.actor, job.base, job.rig
+	local function activeRig(): boolean
+		-- A lookup may finish after the slot changes while both models are still in Workspace.
+		if job.slot ~= nil then
+			local bots = globals.getCharacters(if ctx.soloSide == "L" then "R" else "L")
+			if not bots or (bots[job.slot] or bots[tostring(job.slot)]) ~= actor then
+				return false
+			end
+		elseif (if job.emote then globals.GFCharacter else globals.currentCharacter) ~= actor then
+			return false
+		end
+		local active = actor:GetActiveCharacter()
+		if not job.subRig then
+			return actor ~= globals.currentCharacter and active == rig
+		end
+		local parent = actor.currentRig
+		return parent ~= nil
+			and parent.subRigs ~= nil
+			and parent.subRigs[job.index] == job.subRig
+			and job.subRig.rig == rig
+			and active ~= nil
+			and rig ~= active
+			and rig:IsDescendantOf(active)
+	end
+	local humanoid = job.humanoid
+	local function current(): boolean
+		return ctx.soloRigs ~= nil
+			and ctx.soloRigs[role] == job
+			and soloPlaying(ctx)
+			and globals.isSingleplayer == true
+			and not charactersHidden(ctx)
+			and actor.alive == true
+			and not actor.hasPlayer
+			and not actor.plrChar
+			and not actor.player
+			and actor.charModel == base
+			and base:IsDescendantOf(workspace)
+			and activeRig()
+			and (rig == base or rig:IsDescendantOf(base))
+			and not players:GetPlayerFromCharacter(base)
+			and not players:GetPlayerFromCharacter(rig)
+	end
+	if not current() then
+		result.status = "skipped"
+		return
+	end
+	local rigData = job.subRig or actor.currentRig
+	local appearance = rigData and rigData.descSettings
+	if
+		not humanoid
+		or (rigData and rigData.rigType == "MeshRig")
+		or (not job.subRig and actor.sideAttributes and actor.sideAttributes.NoDescription)
+		or (appearance and appearance.NoDescription)
+		or rig:FindFirstChildOfClass("AnimationController")
+	then
+		result.status = "custom-rig"
+		return
+	end
+	local source, id = avatarChoice(players, value, kind)
+	result.source = source
+	local function showPortrait()
+		if role == "opponent" and id and id > 0 then
+			local thumb = if source == "Outfit ID" then "Outfit" else "AvatarHeadShot"
+			ctx.opponentThumb = `rbxthumb://type={thumb}&id={id}&w=420&h=420`
+			showSoloBoard(ctx, soloStats(ctx.soloStage))
+		end
+	end
+	if not current() or humanoid.Parent ~= rig then
+		result.status = "cancelled"
+		return
+	elseif hasClothing(rig, nil) then
+		result.status = "already-dressed"
+		showPortrait()
+		return
+	end
+	-- A fallback outfit can be cached even when the player chose a username.
+	local description = if source == "default" and not job.subRig
+		then matchAppearance(actor.humanoidDescription)
+		else nil
+	if description then
+		result.usedMatchDescription = true
+	else
+		if source == "default" then
+			local choose = globals.getRandomFriend
+			id = if type(choose) == "function" then choose() else nil
+		end
+		if not current() then
+			result.status = "cancelled"
+			return
+		elseif not id or id <= 0 then
+			result.status = "unresolved"
+			return
+		end
+		result.status = "fetching"
+		if source == "Outfit ID" then
+			description = players:GetHumanoidDescriptionFromOutfitIdAsync(id)
+		else
+			description = players:GetHumanoidDescriptionFromUserIdAsync(id)
+		end
+	end
+	if not description then
+		result.status = "unresolved"
+		return
+	end
+	if not current() or humanoid.Parent ~= rig then
+		description:Destroy()
+		result.status = "cancelled"
+		return
+	elseif hasClothing(rig, nil) then
+		description:Destroy()
+		result.status = "already-dressed"
+		showPortrait()
+		return
+	end
+	result.status = "applying"
+	local ok, err = pcall(function()
+		-- A blank rig can still cache a previously applied outfit.
+		humanoid:ApplyDescriptionResetAsync(description, Enum.AssetTypeVerification.Always)
+	end)
+	local dressed = ok and hasClothing(rig, description)
+	description:Destroy()
+	if not current() or humanoid.Parent ~= rig then
+		result.status = "cancelled"
+	elseif not ok then
+		result.status = "apply-failed"
+		result.error = tostring(err)
+	elseif not dressed then
+		result.status = "clothing-missing"
+	else
+		result.status = "applied"
+		showPortrait()
+	end
+end
+
+local function presentSolo(ctx: any)
+	local globals = ctx.refs.globals
+	local rep = ctx.rep
+	rep.avatars = {}
+	if not soloPlaying(ctx) or (ctx.soloSide ~= "L" and ctx.soloSide ~= "R") then
+		rep.soloBoard = "outside-solo"
+		return
+	end
+	ctx.boardChanges = {}
+	ctx.soloRigs = {}
+	local settings = globals.Settings or {}
+	local function setting(key: string): any
+		local value = ctx.dataTable and ctx.dataTable[key]
+		return if value ~= nil then value else settings[key]
+	end
+	local function schedule(actor: any, role: string, value: any, kind: any, slot: any?, index: number?)
+		if not actor or (actor == globals.currentCharacter and not index) then
+			ctx.soloRigs[role] = nil
+			if not rep.avatars[role] or rep.avatars[role].status ~= "missing" then
+				rep.avatars[role] = { status = "missing" }
+			end
+			return
+		end
+		local sub = index and actor.currentRig.subRigs[index]
+		local base, rig = actor.charModel, if sub then sub.rig else actor:GetActiveCharacter()
+		if not base or not rig or not rig:IsDescendantOf(workspace) then
+			ctx.soloRigs[role] = nil
+			rep.avatars[role] = { status = "waiting-for-rig" }
+			return
+		end
+		local humanoid = rig:FindFirstChildOfClass("Humanoid")
+		local prev = ctx.soloRigs[role]
+		if
+			prev
+			and prev.actor == actor
+			and prev.base == base
+			and prev.rig == rig
+			and prev.humanoid == humanoid
+			and prev.result.status ~= "cancelled"
+		then
+			return
+		end
+		local result: any = { status = "loading" }
+		local job = {
+			actor = actor,
+			base = base,
+			rig = rig,
+			humanoid = humanoid,
+			slot = slot,
+			emote = actor == globals.GFCharacter,
+			subRig = sub,
+			index = index,
+			result = result,
+		}
+		ctx.soloRigs[role] = job
+		rep.avatars[role] = result
+		task.spawn(function()
+			local ok, err = pcall(dressSoloBot, ctx, job, role, value, kind)
+			if not ok then
+				result.error = tostring(err)
+				result.status = if result.status == "fetching" then "fetch-failed" else "unavailable"
+			end
+		end)
+	end
+	local function partners(actor: any, suffix: string)
+		local parent = actor and actor.currentRig
+		if not parent or not parent.subRigs then
+			return
+		end
+		-- Duo and Trio use nested animation rigs, separate from the song's extra bot slots.
+		local choices = parent.descSettings and parent.descSettings.extraIds
+		for index, name in { "Duo", "Trio" } do
+			local sub = parent.subRigs[index]
+			if not sub or sub.parentRig ~= parent then
+				continue
+			end
+			local key = name .. suffix
+			local value, kind = setting(key .. "UserID"), setting(key .. "UserType")
+			local choice = choices and choices[index]
+			if type(choice) == "table" then
+				value, kind = value or choice.id, kind or choice.type
+			end
+			if value ~= nil and (kind or tonumber(value) == 0 or value == "") then
+				schedule(actor, key, value, kind, nil, index)
+			end
+		end
+	end
+	local botSide = if ctx.soloSide == "L" then "R" else "L"
+	local function refresh()
+		if not soloPlaying(ctx) then
+			restoreSoloBoard(ctx)
+			return
+		end
+		local stats = soloStats(ctx.soloStage)
+		if globals.isSingleplayer ~= true then
+			local mode = stats and stats:FindFirstChild("MultiLabel")
+			local label = mode and mode:FindFirstChild("Label")
+			if rep.soloStage.selectorSolo and label and label:IsA("TextLabel") and label.ContentText == "Solo" then
+				showSoloBoard(ctx, stats)
+				rep.avatars.opponent = { status = "missing" }
+			else
+				restoreSoloBoard(ctx)
+				rep.soloBoard = "outside-solo"
+			end
+			return
+		end
+		showSoloBoard(ctx, stats)
+		if rep.soloBoard == "replaced" then
+			restoreSoloBoard(ctx)
+			return
+		end
+		if charactersHidden(ctx) then
+			table.clear(ctx.soloRigs)
+			rep.avatars.hidden = true
+			return
+		end
+		rep.avatars.hidden = nil
+		local bots = globals.getCharacters(botSide) or {}
+		schedule(bots[0] or bots["0"], "opponent", setting("BotUserID"), setting("BotUserType"), 0, nil)
+		schedule(globals.GFCharacter, "emote", setting("EmoteUserID"), setting("EmoteUserType"), nil, nil)
+		partners(globals.currentCharacter, "")
+		partners(globals.GFCharacter, "Emote")
+		local ids, kinds = setting("ExtraBotIDs"), setting("ExtraBotTypes")
+		for slot, actor in bots do
+			local key = tostring(slot)
+			if key ~= "0" and ids and kinds then
+				local id, kind = ids[key] or ids[slot], kinds[key] or kinds[slot]
+				if id ~= nil and kind ~= nil then
+					schedule(actor, "extra" .. key, id, kind, slot, nil)
+				end
+			end
+		end
+	end
+	ctx.refreshSolo = refresh
+	refresh()
 end
 
 -- ---------------------------------------------------------------------------
@@ -1132,6 +1857,443 @@ local function getEventOverlay(ctx: any): any
 	return gui
 end
 
+-- Custom stage presentation: clone the resolved map beside the native solo
+-- stage (never inside workspace.Stages, so MapService/StageZones never see
+-- it), hide only the lobby booth meshes, and drive cinematic cues from the
+-- song clock. Every failure path leaves the native stage untouched.
+local function restoreStageBackground(ctx: any)
+	for _, change in ctx.stageBgChanges or {} do
+		if change.obj.Parent ~= nil and change.obj.Transparency == 1 then
+			change.obj.Transparency = change.before
+		end
+	end
+	ctx.stageBgChanges = nil
+	for _, change in ctx.stageGuiChanges or {} do
+		if change.obj.Parent ~= nil then
+			change.obj.Enabled = change.before
+		end
+	end
+	ctx.stageGuiChanges = nil
+end
+
+local function hideStageCues(ctx: any)
+	ctx.cuesHidden = true
+	for _, rec in ctx.stageCueObjects or {} do
+		pcall(function()
+			rec.obj.Visible = false
+			if rec.obj:IsA("VideoFrame") and rec.obj.Playing then
+				rec.obj:Pause()
+			end
+		end)
+	end
+end
+
+-- Builds one room instance beside the native solo stage: collision off, same
+-- pivot/scale/lights, parented under PFNCustomSongsStage (never Stages).
+local function buildStageModel(ctx: any, mapName: string): any
+	local info = ctx.stageSceneInfo
+	local template = loadStageTemplate(mapName, info.stageMapsPath)
+	if template == nil then
+		return nil, "stage model unavailable: " .. mapName
+	end
+	local clone = template:Clone()
+	for _, d in ipairs(clone:GetDescendants()) do
+		if d:IsA("BasePart") then
+			d.CanCollide = false
+			d.CanQuery = false
+			d.CanTouch = false
+			d.CastShadow = false
+			-- Generic no-art rooms ship pure-black scenery; lift it to a
+			-- readable dark grey instead of a black slab.
+			if d.Color == Color3.new(0, 0, 0) then
+				d.Color = Color3.fromRGB(70, 70, 78)
+			end
+		end
+	end
+	local folder = ctx.stageFolder
+	if folder == nil or folder.Parent == nil then
+		folder = workspace:FindFirstChild("PFNCustomSongsStage")
+		if folder == nil then
+			folder = Instance.new("Folder")
+			folder.Name = "PFNCustomSongsStage"
+			folder.Parent = workspace
+			ctx.stageFolderCreated = true
+		end
+		ctx.stageFolder = folder
+	end
+	clone.Parent = folder
+	local stage = ctx.soloStage
+	local pivot = stage:GetPivot()
+	local spot = ctx.soloSpotInstance
+	if spot == nil or not spot:IsA("BasePart") then
+		local spots = stage:FindFirstChild("Spots")
+		spot = spots and spots:FindFirstChild("BF") or nil
+	end
+	-- Rigs pivot about 3 studs above their feet, so the floor top sits below spot centre.
+	local floorY = if spot then spot.Position.Y + spot.Size.Y / 2 - 3.2 else pivot.Position.Y
+	local dir = Vector3.new(0, 0, 1)
+	local cameras = stage:FindFirstChild("Cameras")
+	local camPart = cameras and cameras:FindFirstChild("Camera") or nil
+	if camPart ~= nil then
+		local dx = camPart.Position.X - pivot.Position.X
+		local dz = camPart.Position.Z - pivot.Position.Z
+		if dx * dx + dz * dz > 0.01 then
+			dir = Vector3.new(dx, 0, dz).Unit
+		end
+	end
+	local rot = CFrame.lookAt(Vector3.zero, dir) * CFrame.Angles(0, math.pi, 0)
+	clone:PivotTo(CFrame.new(pivot.Position.X, floorY, pivot.Position.Z) * rot)
+	clone:ScaleTo(1.5)
+	local floor = clone:FindFirstChild("Floor", true)
+	if floor ~= nil and floor:IsA("BasePart") then
+		for _, lx in ipairs({ -8, 8 }) do
+			local att = Instance.new("Attachment")
+			att.Name = "PFNStageLight"
+			att.Position = Vector3.new(lx, 7, 3)
+			att.Parent = floor
+			local lamp = Instance.new("PointLight")
+			lamp.Name = "PFNStageLight"
+			lamp.Brightness = 0.35
+			lamp.Range = 22
+			lamp.Color = Color3.fromRGB(214, 204, 188)
+			lamp.Shadows = false
+			lamp.Parent = att
+		end
+	end
+	return clone
+end
+
+-- Swaps the active room for a later (or earlier, when seeking) map. The old
+-- clone is only removed after the replacement is mounted.
+local function switchStageMap(ctx: any, mapName: string): boolean
+	if ctx.stageModel == nil or ctx.stageMapName == mapName or ctx.cuesHidden then
+		return false
+	end
+	local ok, clone = pcall(buildStageModel, ctx, mapName)
+	if not ok or typeof(clone) ~= "Instance" then
+		ctx.stageSwitchErr = tostring(clone)
+		local sc = ctx.rep.stageScene
+		if type(sc) == "table" then
+			sc.switchError = tostring(clone)
+			sc.switchAttempt = mapName
+		end
+		return false
+	end
+	local old = ctx.stageModel
+	ctx.stageModel = clone
+	ctx.stageMapName = mapName
+	if old ~= nil then
+		pcall(function()
+			old:Destroy()
+		end)
+	end
+	local sc = ctx.rep.stageScene
+	if type(sc) == "table" then
+		sc.switches = (sc.switches or 0) + 1
+		sc.map = mapName
+	end
+	return true
+end
+
+local function syncStageCues(ctx: any, rawMs: number)
+	local info = ctx.stageSceneInfo
+	local t = rawMs
+	if t < 0 then
+		local wall = (os.clock() - (ctx.stageClock0 or os.clock())) * 1000
+		t = math.max(t, -(info.prerollMax or 0) + wall)
+	end
+	if ctx.stageModel ~= nil and type(info.changes) == "table" and #info.changes > 0 then
+		local want = info.mapName
+		for _, change in ipairs(info.changes) do
+			if t >= change.t then
+				want = change.map
+			end
+		end
+		if want ~= ctx.stageMapName then
+			switchStageMap(ctx, want)
+		end
+	end
+	local objs = ctx.stageCueObjects
+	if objs == nil then
+		return
+	end
+	local playing = ctx.phase == "playing" or ctx.phase == "finishing" or ctx.phase == "preparing"
+	for _, rec in ipairs(objs) do
+		local cue = rec.cue
+		local obj = rec.obj
+		local start = if cue.preRoll then -(info.prerollMax or 0) + cue.t0 else cue.t0
+		local stop = if cue.preRoll then -(info.prerollMax or 0) + cue.t1 else cue.t1
+		local active = playing and not ctx.cuesHidden and t >= start and t < stop
+		obj.Visible = active
+		if cue.kind == "video" then
+			if active and not obj.IsLoaded and not rec.failedCounted and (t - start) > 2000 then
+				-- Live-client custom assets cannot load MP4s; count once.
+				rec.failedCounted = true
+				local sc = ctx.rep.stageScene
+				if type(sc) == "table" and (sc.cuesFailed == nil or type(sc.cuesFailed) == "number") then
+					sc.cuesFailed = (sc.cuesFailed or 0) + 1
+				end
+			end
+			if active and obj.IsLoaded then
+				local pos = (t - start) / 1000 * cue.rate
+				if cue.loop and obj.TimeLength > 0 then
+					pos %= obj.TimeLength
+				end
+				if math.abs(obj.TimePosition - pos) > 0.13 then
+					obj.TimePosition = pos
+				end
+				if not obj.Playing then
+					obj:Play()
+				end
+			elseif obj.Playing then
+				obj:Pause()
+			end
+		elseif cue.titleCard and active then
+			local fadeIn = math.clamp((t - start) / 1000, 0, 1)
+			local fadeOut = math.clamp((stop - t) / 1000, 0, 1)
+			obj.ImageTransparency = 1 - math.min(fadeIn, fadeOut)
+		end
+	end
+end
+
+local function createStageCues(ctx: any): number
+	local gui = getEventOverlay(ctx)
+	if gui == nil then
+		return #ctx.stageSceneInfo.cues
+	end
+	local container = Instance.new("Frame")
+	container.Name = "StageCues"
+	container.Size = UDim2.fromScale(1, 1)
+	container.BackgroundTransparency = 1
+	container.ZIndex = 1
+	container.Parent = gui
+	ctx.cueContainer = container
+	local failed = 0
+	local objs: { any } = {}
+	for _, cue in ipairs(ctx.stageSceneInfo.cues) do
+		local ok, obj = pcall(function()
+			local content = loadLocalContent(ctx.basePath, cue.path)
+			if content == nil then
+				return nil
+			end
+			if cue.kind == "video" then
+				local v = Instance.new("VideoFrame")
+				v.Name = "StageCueVideo"
+				v.Size = UDim2.fromScale(1, 1)
+				v.BackgroundTransparency = 1
+				v.ZIndex = 2
+				v.VideoContent = content
+				v.Volume = if cue.preRoll then 0.48 else 0
+				v.Looped = cue.loop
+				v.Visible = false
+				v.Parent = container
+				return v
+			end
+			local im = Instance.new("ImageLabel")
+			im.Name = "StageCueImage"
+			im.BackgroundTransparency = 1
+			im.ZIndex = 2
+			im.ImageContent = content
+			im.ImageTransparency = 1 - math.clamp(cue.opacity or 1, 0, 1)
+			local rect = cue.rect
+			if type(rect) == "table" then
+				im.AnchorPoint = Vector2.new(0, 0)
+				im.Position = UDim2.fromScale(rect[1], rect[2])
+				im.Size = UDim2.fromScale(rect[3], rect[4])
+				im.ScaleType = Enum.ScaleType.Fit
+			else
+				im.AnchorPoint = Vector2.new(0.5, 0.5)
+				im.Position = UDim2.fromScale(0.5, 0.5)
+				im.Size = UDim2.fromScale(1, 1)
+				im.ScaleType = if cue.stretch then Enum.ScaleType.Stretch else Enum.ScaleType.Fit
+			end
+			im.Visible = false
+			im.Parent = container
+			return im
+		end)
+		if ok and obj ~= nil then
+			table.insert(objs, { cue = cue, obj = obj })
+		else
+			failed += 1
+		end
+	end
+	ctx.stageCueObjects = objs
+	return failed
+end
+
+-- Mirrors MapService:CreateStage, which parks the lobby Map/Shop models
+-- (Parent=nil) for the whole song and restores them in Destroy. We park only
+-- those two roots — no terrain clear, no camera/stage takeover.
+local function parkLobby(ctx: any): number
+	ctx.parkedLobby = {}
+	for _, name in ipairs({ "Map", "Shop" }) do
+		local inst = workspace:FindFirstChild(name)
+		if inst ~= nil and inst.Parent == workspace then
+			inst.Parent = nil
+			table.insert(ctx.parkedLobby, inst)
+		end
+	end
+	return #ctx.parkedLobby
+end
+
+local function restoreLobbyPark(ctx: any)
+	for _, inst in ctx.parkedLobby or {} do
+		if inst.Parent == nil then
+			inst.Parent = workspace
+		end
+	end
+	ctx.parkedLobby = nil
+end
+
+local function presentCustomStage(ctx: any): boolean
+	local rep = ctx.rep
+	local info = ctx.stageSceneInfo
+	if info == nil then
+		rep.stageScene = { present = false, err = "no-scene-info" }
+		return false
+	end
+	if info.mapName == nil then
+		rep.stageScene = { present = false, err = info.mapErr or "no-map", cuesTotal = #info.cues }
+		return false
+	end
+	local clone: any = nil
+	local ok, err = xpcall(function()
+		local built, buildErr = buildStageModel(ctx, info.mapName)
+		if built == nil then
+			error(buildErr or ("stage model unavailable: " .. info.mapName))
+		end
+		clone = built
+		local stage = ctx.soloStage
+		ctx.stageModel = clone
+		ctx.stageMapName = info.mapName
+		ctx.stageBgChanges = {}
+		ctx.stageGuiChanges = {}
+		local internals = stage:FindFirstChild("Internals")
+		if internals ~= nil then
+			for _, name in ipairs({ "Speaker", "Speaker_Outline", "Bolts" }) do
+				local mesh = internals:FindFirstChild(name)
+				if mesh ~= nil and mesh:IsA("BasePart") then
+					table.insert(ctx.stageBgChanges, { obj = mesh, before = mesh.Transparency })
+					mesh.Transparency = 1
+				end
+			end
+			-- The hologram screen (with the lobby board) would float in the
+			-- middle of the custom room; hide it for the run and restore after.
+			local hologram = internals:FindFirstChild("Hologram")
+			if hologram ~= nil and hologram:IsA("BasePart") then
+				table.insert(ctx.stageBgChanges, {
+					obj = hologram,
+					before = if ctx.hologramBefore ~= nil then ctx.hologramBefore else hologram.Transparency,
+				})
+				hologram.Transparency = 1
+			end
+			if hologram ~= nil then
+				for _, d in ipairs(hologram:GetDescendants()) do
+					if d:IsA("SurfaceGui") and d.Enabled then
+						table.insert(ctx.stageGuiChanges, { obj = d, before = d.Enabled })
+						d.Enabled = false
+					end
+				end
+			end
+		end
+		-- The lobby spot sits in a gap between slabs. A hidden solid deck keeps
+		-- the character out of the void while a room plays and after it ends.
+		local deck = workspace:FindFirstChild("PFNCustomSongsDeck")
+		if deck == nil then
+			local deckSpot: any = ctx.soloSpotInstance
+			if deckSpot == nil or not deckSpot:IsA("BasePart") then
+				local spots = stage:FindFirstChild("Spots")
+				deckSpot = spots and spots:FindFirstChild("BF") or nil
+			end
+			local deckPivot = stage:GetPivot().Position
+			local spotY = if deckSpot ~= nil then deckSpot.Position.Y + deckSpot.Size.Y / 2 else deckPivot.Y
+			deck = Instance.new("Part")
+			deck.Name = "PFNCustomSongsDeck"
+			deck.Anchored = true
+			deck.CanCollide = true
+			deck.CanQuery = false
+			deck.CanTouch = false
+			deck.CastShadow = false
+			deck.TopSurface = Enum.SurfaceType.Smooth
+			deck.BottomSurface = Enum.SurfaceType.Smooth
+			deck.Transparency = 1
+			deck.Size = Vector3.new(36, 1, 26)
+			deck.CFrame = CFrame.new(deckPivot.X, spotY - 3.2, deckPivot.Z)
+			deck.Parent = workspace
+		end
+		parkLobby(ctx)
+		ctx.stageClock0 = os.clock()
+		local okCues, cueErr = pcall(createStageCues, ctx)
+		if okCues then
+			ctx.stageSyncFn = function(now: number)
+				syncStageCues(ctx, now)
+			end
+		else
+			ctx.stageCueError = tostring(cueErr)
+		end
+	end, function(e)
+		return debug.traceback(tostring(e), 2)
+	end)
+	if not ok then
+		ctx.remoteStage = "present-failed"
+		if clone ~= nil then
+			pcall(function()
+				clone:Destroy()
+			end)
+		end
+		ctx.stageModel = nil
+		restoreStageBackground(ctx)
+		local tb = tostring(err)
+		rep.stageScene = { present = false, map = info.mapName, error = tb, trace = string.sub(tb, 1, 900) }
+		ctx.presentError = tb
+		return false
+	end
+	local parts = 0
+	pcall(function()
+		parts = #clone:GetDescendants()
+	end)
+	rep.stageScene = {
+		present = true,
+		map = info.mapName,
+		parts = parts,
+		bgChanges = #(ctx.stageBgChanges or {}),
+		cuesTotal = #info.cues,
+		cuesFailed = ctx.stageCueError ~= nil and "all" or nil,
+		prerollMs = info.prerollMax,
+		changesTotal = #(info.changes or {}),
+		switches = 0,
+	}
+	return true
+end
+
+local function restoreCustomStage(ctx: any)
+	hideStageCues(ctx)
+	ctx.stageSyncFn = nil
+	if ctx.cueContainer ~= nil then
+		pcall(function()
+			ctx.cueContainer:Destroy()
+		end)
+		ctx.cueContainer = nil
+	end
+	ctx.stageCueObjects = nil
+	ctx.stageMapName = nil
+	restoreStageBackground(ctx)
+	restoreLobbyPark(ctx)
+	if ctx.stageModel ~= nil then
+		pcall(function()
+			ctx.stageModel:Destroy()
+		end)
+		ctx.stageModel = nil
+	end
+	if ctx.stageFolderCreated and ctx.stageFolder ~= nil and #ctx.stageFolder:GetChildren() == 0 then
+		pcall(function()
+			ctx.stageFolder:Destroy()
+		end)
+	end
+	ctx.stageFolder = nil
+	ctx.stageFolderCreated = false
+end
+
 local function showCreditOverlay(ctx: any, flipped: boolean): boolean
 	local ok, res = pcall(function()
 		local gui = getEventOverlay(ctx)
@@ -1639,6 +2801,15 @@ local function schedulerLoop(ctx: any)
 				idx += 1
 			end
 		end
+		if ctx.stageSyncFn then
+			local okSync, errSync = pcall(ctx.stageSyncFn, now)
+			if not okSync then
+				ctx.stageSyncFn = nil
+				if type(ctx.rep.stageScene) == "table" then
+					ctx.rep.stageScene.syncError = tostring(errSync)
+				end
+			end
+		end
 		task.wait(0.05)
 	end
 end
@@ -1692,6 +2863,12 @@ local function doTeardown(ctx: any): any
 
 	step("scheduler-off", function()
 		ctx.alive = false
+	end)
+	step("solo-board", function()
+		restoreSoloBoard(ctx)
+	end)
+	step("custom-stage", function()
+		restoreCustomStage(ctx)
 	end)
 	step("abruptGameEnd", function()
 		if ctx.loadAttempted and not ctx.endedNaturally then
@@ -1863,7 +3040,39 @@ function M.stop()
 	rep.cleanup = cleanup
 	rep.ok = cleanup.ok == true
 	rep.counts = ctx.counts
+	rep.soloBoard = ctx.rep.soloBoard
+	rep.avatars = ctx.rep.avatars
+	rep.stageScene = ctx.rep.stageScene
 	if rep.ok then
+		-- Safety net: if clearUp left the local character falling far below
+		-- the stage (its lobby floor was parked during the song), put them
+		-- back at a lobby spawn with zero velocity.
+		pcall(function()
+			local plr = game:GetService("Players").LocalPlayer
+			local char = plr and plr.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart")
+			local pivotY = -math.huge
+			pcall(function()
+				pivotY = ctx.soloStage:GetPivot().Position.Y
+			end)
+			if hrp ~= nil and hrp.Position.Y < pivotY - 60 then
+				local spawn: any = nil
+				for _, d in ipairs(workspace:GetDescendants()) do
+					if d:IsA("SpawnLocation") then
+						spawn = d
+						break
+					end
+				end
+				if spawn ~= nil then
+					hrp.AssemblyLinearVelocity = Vector3.zero
+					hrp.CFrame = CFrame.new(spawn.Position + Vector3.new(0, 4, 0))
+					local hum = char:FindFirstChildOfClass("Humanoid")
+					if hum ~= nil then
+						hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+					end
+				end
+			end
+		end)
 		activeCtx = nil
 		M.playing = false
 		rep.stage = "stopped"
@@ -1888,6 +3097,13 @@ local function watcherLoop(ctx: any)
 		if not ctx.alive or activeCtx ~= ctx or ctx.phase ~= "playing" then
 			break
 		end
+		if ctx.refreshSolo then
+			local ok, err = pcall(ctx.refreshSolo)
+			if not ok then
+				ctx.rep.presentationError = tostring(err)
+				ctx.refreshSolo = nil
+			end
+		end
 		local sp = rawget(ctx.refs.globals, "songPlayer")
 		if type(sp) ~= "table" then
 			continue
@@ -1895,9 +3111,29 @@ local function watcherLoop(ctx: any)
 		local tl = rawget(sp, "timeLength")
 		local tp = rawget(sp, "timePosition")
 		local paused = rawget(sp, "paused")
+		local state = ctx.refs.state
+		if rawget(state, "inSong") == false and rawget(state, "loadedSong") == false then
+			ctx.rep.finish_ok = false
+			ctx.rep.finish_err = "Afternight cleared the song before the natural end"
+			ctx.rep.stage = "engine-ended"
+			ctx.endedNaturally = false
+			ctx.phase = "ended"
+			ctx.alive = false
+			hideStageCues(ctx)
+			M.lastReport = ctx.rep
+			task.defer(function()
+				if activeCtx == ctx then
+					M.stop()
+				end
+			end)
+			break
+		end
 		if type(tl) == "number" and tl > 0 and type(tp) == "number" and paused == false and (tl - tp) <= 0.25 then
 			ctx.phase = "finishing"
 			local endFn = rawget(ctx.refs.globals, "endSong") or rawget(ctx.refs.env, "endSong")
+			-- Restore the parked lobby and native booth BEFORE clearUp runs
+			-- inside endSong, or the respawn logic loses its floor/spawn.
+			restoreCustomStage(ctx)
 			local ok = false
 			local err: any = "endSong unavailable"
 			if type(endFn) == "function" then
@@ -1912,6 +3148,7 @@ local function watcherLoop(ctx: any)
 			ctx.endedNaturally = ok
 			ctx.phase = "ended"
 			ctx.alive = false
+			hideStageCues(ctx)
 			-- Keep both network guards active while the results screen is open.
 			-- The user calls stop() after dismissing or reviewing local results;
 			-- teardown then waits out clearUp's delayed audio unload.
@@ -2158,15 +3395,22 @@ local function findSoloStageContext(refs: any): (any, string?, any)
 end
 
 local function buildChartSource(chartJson: string): string
-	-- A single %q literal for a whole chart can fail to load as a
+	-- A single literal for a whole chart can fail to load as a
 	-- ModuleScript once it gets large (observed at ~84k chars). Emit the
-	-- JSON as a concatenation of small literals instead; each piece is
-	-- independently %q-encoded, so concatenation round-trips exactly.
+	-- JSON as a concatenation of small long-bracket literals instead.
+	-- Long brackets avoid escaping JSON quotes, keeping dense charts below
+	-- both the Source limit and the review limit.
 	local parts: { string } = {}
 	local chunkSize = 12000
 	local i = 1
 	local n = #chartJson
 	while i <= n do
+		local first = string.byte(chartJson, i)
+		if first == 10 or first == 13 then
+			table.insert(parts, string.format("%q", string.sub(chartJson, i, i)))
+			i += 1
+			continue
+		end
 		local j = math.min(i + chunkSize - 1, n)
 		while j < n do
 			local b = string.byte(chartJson, j + 1)
@@ -2176,7 +3420,19 @@ local function buildChartSource(chartJson: string): string
 				break
 			end
 		end
-		table.insert(parts, string.format("%q", string.sub(chartJson, i, j)))
+		if j < n then
+			local nextByte = string.byte(chartJson, j + 1)
+			if nextByte == 10 or nextByte == 13 then
+				j += 1
+			end
+		end
+		local piece = string.sub(chartJson, i, j)
+		local level = 0
+		while string.find(piece, "]" .. string.rep("=", level) .. "]", 1, true) ~= nil do
+			level += 1
+		end
+		local eq = string.rep("=", level)
+		table.insert(parts, "[" .. eq .. "[" .. piece .. "]" .. eq .. "]")
 		i = j + 1
 	end
 	return "return " .. table.concat(parts, " .. ")
@@ -2493,9 +3749,12 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		rate = rateArg
 	end
 	rep.songId = songKey
-	rep.songName = tostring(rawget(song, "title") or songKey)
+	rep.modTitle = displayName(rawget(manifest, "title"), modName)
+	rep.songName = displayName(rawget(song, "title"), songKey)
 	rep.difficulty = diffKey
 	rep.rate = rate
+	local stageInfo = resolveStageForPlay(modRecord, manifest, song, diffEntry)
+	rep.stageScene = { present = false, map = stageInfo.mapName, err = stageInfo.mapErr, cuesTotal = #stageInfo.cues }
 
 	-- Require a real solo Speaker context. This is the supported match
 	-- start path: the player entered the spot themselves and Afternight
@@ -2516,6 +3775,16 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		singleplayerAttr = soloStage.singleplayerAttr,
 		selectorSolo = soloStage.selectorSolo,
 	}
+	-- Capture the hologram's lobby transparency before loadSong/game logic
+	-- hides it for the song; teardown must restore this value, not the
+	-- mid-song one.
+	local hologramBefore: any = nil
+	pcall(function()
+		local hol = soloStage.stage.Internals:FindFirstChild("Hologram")
+		if hol ~= nil and hol:IsA("BasePart") then
+			hologramBefore = hol.Transparency
+		end
+	end)
 
 	-- Chart file: validate before mutating any game state.
 	local chartRel = rawget(diffEntry, "chart")
@@ -2609,6 +3878,19 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		hudApi = nil,
 		prevHudSettings = nil,
 		hudSettingsPatched = false,
+		stageSceneInfo = stageInfo,
+		stageModel = nil,
+		stageBgChanges = nil,
+		stageGuiChanges = nil,
+		stageCueObjects = nil,
+		stageSyncFn = nil,
+		stageCueError = nil,
+		cueContainer = nil,
+		stageFolder = nil,
+		stageFolderCreated = false,
+		stageClock0 = 0,
+		cuesHidden = false,
+		hologramBefore = hologramBefore,
 		timeline = timeline,
 		cleanupDone = {},
 		teardownReport = {},
@@ -2700,7 +3982,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 				Sides = { L = {}, R = {} },
 				PlayerAmmo = { L = 0, R = 0 },
 				IsSolo = soloStage.singleplayerAttr == true,
-				Mod = modName,
+				Mod = rep.modTitle,
 				Song = rep.songName,
 				Difficulty = diffKey,
 				Rate = rate,
@@ -2914,6 +4196,13 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		end
 	end
 
+	-- Custom 3D stage + cinematic cues beside the native stage. Purely
+	-- cosmetic: any failure leaves the native solo stage untouched.
+	local okStage, errStage = pcall(presentCustomStage, ctx)
+	if not okStage then
+		rep.stageScene = { present = false, error = tostring(errStage) }
+	end
+
 	-- loadSong set stageRemote from the solo stage's Hits remote. Keep it
 	-- for this run: the stage context (cameras/bot) needs it, and the
 	-- active namecall guard blocks/counts any FireServer/InvokeServer
@@ -2949,6 +4238,11 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	rep.start_loadedSong = rawget(refs.state, "loadedSong")
 
 	ctx.phase = "playing"
+	local presented, presentationErr = pcall(presentSolo, ctx)
+	if not presented then
+		rep.presentationError = tostring(presentationErr)
+		rep.soloBoard = rep.soloBoard or "unavailable"
+	end
 	task.spawn(schedulerLoop, ctx)
 	task.spawn(watcherLoop, ctx)
 
@@ -2979,6 +4273,10 @@ function M.install(opts: any)
 	opts = opts or {}
 	local basePath = tostring(opts.basePath or DEFAULT_BASE_PATH)
 	local modName = tostring(opts.modName or DEFAULT_MOD_NAME)
+	local stageMapsPath = tostring(opts.stageMapsPath or siblingStageMapsPath(basePath))
+	if not isSafeRel(stageMapsPath) then
+		stageMapsPath = siblingStageMapsPath(basePath)
+	end
 	local rep: any = { stage = "install", ok = false }
 	if type(M._installedMods) == "table" and M._installedMods[modName] ~= nil then
 		M._installed = M._installedMods[modName]
@@ -3189,12 +4487,14 @@ function M.install(opts: any)
 		previousCategory = previousCategory,
 		basePath = basePath,
 		modName = modName,
+		stageMapsPath = stageMapsPath,
 	}
 	M._installedMods[modName] = M._installed
 	rep.stage = "installed"
 	rep.ok = true
 	rep.modName = modName
 	rep.basePath = basePath
+	rep.stageMapsPath = stageMapsPath
 	rep.songCount = #catSongs
 	rep.normalDifficultyKey = canonicalNormalKey(refs)
 	M.lastReport = rep

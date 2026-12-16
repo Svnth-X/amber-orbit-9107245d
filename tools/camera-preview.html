@@ -1,0 +1,952 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PFN · Camera timing</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e12;
+      --surface: #14181f;
+      --rule: #2a303a;
+      --quiet: #9ca8b9;
+      --lime: #daff76;
+      --left: #ff8b98;
+      --right: #68e0dc;
+      --mid: #f9c575;
+    }
+    body {
+      background: var(--bg);
+      color: #edf2f7;
+      margin: 0;
+      font:
+        15px/1.45 "Segoe UI",
+        sans-serif;
+    }
+    main {
+      max-width: 990px;
+      margin: auto;
+      padding: 26px clamp(14px, 4vw, 40px) 42px;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: clamp(24px, 4.5vw, 36px);
+      letter-spacing: -0.04em;
+    }
+    h2 {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    header,
+    .line,
+    .controls,
+    .legend,
+    footer,
+    .identity {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header,
+    .line,
+    footer {
+      justify-content: space-between;
+    }
+    .identity {
+      color: var(--quiet);
+      font:
+        600 11px/1.4 Consolas,
+        monospace;
+      letter-spacing: 0.14em;
+    }
+    .brand {
+      letter-spacing: 0;
+      background: var(--lime);
+      color: #101410;
+      padding: 3px 7px;
+      border-radius: 4px;
+      font:
+        900 15px/1.1 "Segoe UI",
+        sans-serif;
+      transform: skew(-8deg);
+    }
+    header {
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .title {
+      margin: 23px 0 18px;
+    }
+    #title {
+      overflow-wrap: anywhere;
+    }
+    .mono,
+    time,
+    output {
+      font-family: Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    small,
+    .muted,
+    footer {
+      color: var(--quiet);
+      font-size: 13px;
+    }
+    #stats {
+      font-size: 13px;
+      letter-spacing: 0.01em;
+    }
+    select,
+    button {
+      border: 1px solid #728397;
+      min-height: 44px;
+      background: #1b2129;
+      color: inherit;
+      padding: 9px 13px;
+      border-radius: 8px;
+      font:
+        600 14px "Segoe UI",
+        sans-serif;
+      cursor: pointer;
+      max-width: 100%;
+    }
+    select {
+      max-width: min(100%, 350px);
+      font-size: 14px;
+    }
+    label {
+      color: var(--quiet);
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .field {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      max-width: 100%;
+      gap: 7px;
+    }
+    button:enabled:hover,
+    select:hover {
+      border-color: var(--quiet);
+      background: #252d38;
+    }
+    button:enabled:hover,
+    label:hover {
+      text-decoration: underline;
+    }
+    button:enabled:active,
+    select:active {
+      outline: 2px solid currentColor;
+      outline-offset: -4px;
+    }
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible {
+      outline: 2px solid var(--lime);
+      outline-offset: 2px;
+    }
+    button:disabled {
+      border-style: dashed;
+      color: var(--quiet);
+      cursor: not-allowed;
+    }
+    #play {
+      background: var(--lime);
+      color: #101410;
+      border: 0;
+      min-width: 95px;
+      font-weight: 700;
+    }
+    #play:hover {
+      background: #e4ffa3;
+    }
+    .deck {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 15px;
+      overflow: hidden;
+    }
+    .stage {
+      background: #0d1118;
+      position: relative;
+      overflow: hidden;
+    }
+    .stage svg {
+      display: block;
+      width: 100%;
+      height: clamp(170px, 26vw, 236px);
+    }
+    .stage :is(img, video) {
+      position: absolute;
+      inset: 0;
+      margin: auto;
+      width: 100%;
+      height: 64%;
+      object-fit: contain;
+      background: #0d1118;
+    }
+    #motion, #caption {
+      text-align: center;
+      color: #edf2f7;
+      background: #0d1118;
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }
+    #motion:not(:empty), #caption:not(:empty) {
+      padding: 0 12px 10px;
+    }
+    @media (max-width: 600px) {
+      #guide {
+        transform: scaleX(1.2) translateX(-31.5px);
+      }
+    }
+    .top {
+      position: absolute;
+      top: 13px;
+      left: 17px;
+      right: 17px;
+      color: #bbc8da;
+      font-size: 12px;
+      gap: 4px;
+      background: #0d1118;
+    }
+    .live {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    #focus {
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+    }
+    .labels {
+      display: flex;
+      position: absolute;
+      bottom: 11px;
+      left: 0;
+      right: 0;
+      justify-content: space-evenly;
+    }
+    .labels span {
+      width: 25%;
+      text-align: center;
+      letter-spacing: 0.1em;
+      font-size: 12px;
+      font-weight: 600;
+      color: #a9b5c8;
+      background: #0d1118;
+    }
+    .labels .active {
+      color: var(--accent);
+    }
+    .panel {
+      padding: 17px 18px 14px;
+    }
+    .timeline {
+      height: 83px;
+      position: relative;
+      margin: 3px 0 6px;
+    }
+    .timeline canvas,
+    .timeline input {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    input[type="range"] {
+      appearance: none;
+      margin: 0;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      appearance: none;
+      width: 3px;
+      height: 82px;
+      background: white;
+      box-shadow: 0 0 0 1px #0b0e1266;
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 3px;
+      height: 82px;
+      border: 0;
+      background: white;
+    }
+    .legend {
+      font-size: 12px;
+      gap: 14px;
+      color: var(--quiet);
+    }
+    .legend span {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .legend .dot {
+      border-radius: 2px;
+      width: 10px;
+      height: 7px;
+    }
+    .transport {
+      border-top: 1px solid var(--rule);
+      margin-top: 15px;
+      padding-top: 15px;
+    }
+    .controls {
+      gap: 7px;
+    }
+    .controls button {
+      padding: 9px 11px;
+    }
+    #now {
+      font-size: 15px;
+    }
+    #length {
+      font-size: 13px;
+      color: var(--quiet);
+    }
+    #notice {
+      font-size: 13px;
+      color: var(--mid);
+      padding-top: 10px;
+    }
+    #notice:empty {
+      display: none;
+    }
+    .listhead {
+      margin: 22px 0 12px;
+    }
+    #log {
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      max-height: 242px;
+      overflow: auto;
+      scrollbar-color: #475366 transparent;
+    }
+    #log button {
+      border: 0;
+      border-radius: 0;
+      display: grid;
+      grid-template-columns: 90px 1fr minmax(0, 1fr);
+      gap: 10px;
+      align-items: center;
+      width: 100%;
+      font-weight: 500;
+      text-align: left;
+      border-bottom: 1px solid #252a33;
+      background: transparent;
+      padding: 11px 16px;
+      font-size: 14px;
+      overflow-wrap: anywhere;
+    }
+    #log button:focus-visible {
+      outline-offset: -3px;
+    }
+    #log button:last-child {
+      border: 0;
+    }
+    #log button:hover {
+      background: #202730;
+    }
+    #log button.current {
+      background: #222a31;
+      box-shadow: inset 3px 0 var(--lime);
+    }
+    time {
+      color: #a9b5c8;
+      font-size: 13px;
+    }
+    .detail {
+      color: #b8c4d4;
+      font-size: 13px;
+      text-align: right;
+      overflow-wrap: anywhere;
+    }
+    footer {
+      padding: 15px 0;
+      font-size: 12px;
+    }
+    #rate {
+      padding: 6px 9px;
+      font:
+        13px Consolas,
+        monospace;
+    }
+    #message {
+      font-size: 13px;
+      color: var(--mid);
+      min-height: 1.45em;
+    }
+    @media (max-width: 550px) {
+      header .field,
+      header select {
+        width: 100%;
+        max-width: 100%;
+      }
+      .panel {
+        padding: 12px;
+      }
+      .title {
+        margin: 15px 0 12px;
+      }
+      .transport .controls {
+        width: 100%;
+      }
+      .legend {
+        gap: 9px;
+        font-size: 11px;
+      }
+      .controls button {
+        flex: 1;
+        padding-inline: 4px;
+        font-size: 13px;
+      }
+      #play {
+        min-width: 70px;
+      }
+      #log button {
+        grid-template-columns: 64px minmax(0, 1fr);
+        gap: 3px 8px;
+        padding: 10px 9px;
+        font-size: 13px;
+      }
+      #log .detail {
+        grid-column: 2;
+        text-align: left;
+      }
+      time,
+      .detail {
+        font-size: 12px;
+      }
+      .top {
+        font-size: 11px;
+      }
+      .title {
+        gap: 4px;
+      }
+      .title > div {
+        width: 100%;
+      }
+      .labels span {
+        font-size: 10px;
+      }
+    }
+    @media (max-width: 360px) {
+      .controls:first-child {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+      }
+      #play {
+        grid-column: span 2;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <div class="identity"><span class="brand">PFN</span> CAMERA TIMING</div>
+      <div class="field">
+        <label for="songs">Song and difficulty</label>
+        <select id="songs"></select>
+      </div>
+    </header>
+    <div class="line title">
+      <div>
+        <h1 id="title"></h1>
+        <div id="subtitle" class="muted"></div>
+      </div>
+      <div id="stats" class="mono muted"></div>
+    </div>
+    <div class="deck">
+      <div class="stage">
+        <svg viewBox="0 0 900 240" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse">
+              <path d="M0 30V0H30" fill="none" stroke="#202736" stroke-width="1" />
+            </pattern>
+            <radialGradient id="glow">
+              <stop stop-color="var(--accent)" stop-opacity=".22" />
+              <stop offset="1" stop-color="var(--accent)" stop-opacity="0" />
+            </radialGradient>
+            <g id="stand" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round">
+              <rect x="-10" y="-44" width="20" height="35" rx="10" />
+              <path d="M-17-28v9a17 17 0 0 0 34 0v-9M0-2v39M-18 38h36M-9-30h6M-9-24h6M3-30h6M3-24h6" />
+            </g>
+            <path id="guide" transform="translate(-31.5 0)" d="M-8 0H8M-1-7L-8 0l7 7 M21-8V8M14 1l7 7 7-7 M42 8V-8M35-1l7-7 7 7 M55 0H71M64-7l7 7-7 7"
+                  stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+          </defs>
+          <path fill="url(#grid)" d="M0 0h900v240H0z" />
+          <path d="M0 175H900" stroke="#303946" stroke-dasharray="3 7" />
+          <g id="stageRoll">
+            <g id="frame">
+              <ellipse rx="226" ry="142" fill="url(#glow)" />
+              <path
+                d="M-78-40v-24h24m108 0h24v24m0 80v24h-24m-108 0h-24V40"
+                fill="none"
+                stroke="var(--accent)"
+                stroke-width="2.8"
+              />
+            </g>
+            <use href="#stand" x="225" y="125" style="color: var(--left)" />
+            <use href="#stand" x="675" y="125" style="color: var(--right)" />
+            <g transform="translate(450 126)" stroke="var(--mid)" fill="#171b21" stroke-width="2.5">
+              <rect x="-26" y="-38" width="52" height="76" rx="6" />
+              <circle cy="12" r="17" />
+              <circle cy="12" r="6" />
+              <circle cy="-19" r="8" />
+            </g>
+          </g>
+          <rect id="shade" width="900" height="240" fill="black" opacity="0" />
+          <path id="bars" fill="black" />
+          <g id="lanes">
+            <use href="#guide" x="355" y="175" style="color: var(--left)" />
+            <use href="#guide" x="545" y="175" style="color: var(--right)" />
+          </g>
+        </svg>
+        <video id="intro" width="718" height="404" muted playsinline hidden></video>
+        <img id="art" alt="" width="720" height="405" hidden />
+        <div class="line top mono">
+          <span class="live" style="color: var(--accent)"><i class="dot"></i><span id="focus"></span></span
+          ><span id="readout"></span>
+        </div>
+        <div class="labels">
+          <span id="pos0">DAD · LEFT</span><span id="pos2">CENTER</span><span id="pos1">BF · RIGHT</span>
+        </div>
+      </div>
+      <div id="motion" class="mono"></div>
+      <div id="caption"></div>
+      <div class="panel">
+        <div class="line">
+          <div class="field"><label for="seek">Position</label><span class="mono"><span id="now"></span><span id="length"></span></span></div>
+          <small id="next"></small>
+        </div>
+        <div class="timeline">
+          <canvas id="wave"></canvas
+          ><input
+            id="seek"
+            type="range"
+            min="0"
+            step="1"
+            value="0"
+          />
+        </div>
+        <div class="legend">
+          <span><i class="dot" style="color: var(--left)"></i>Dad</span
+          ><span><i class="dot" style="color: var(--mid)"></i>Center</span
+          ><span><i class="dot" style="color: var(--right)"></i>BF</span
+          ><span><i class="dot" style="color: var(--lime)"></i>Effect</span>
+        </div>
+        <div class="line transport">
+          <div class="controls">
+            <button id="play">▶ Play</button><button id="prev">‹ Prev turn</button
+            ><button id="jump">Next turn ›</button>
+          </div>
+          <div class="controls">
+            <label for="rate">Playback speed</label>
+            <select id="rate">
+              <option value="0.5">0.5×</option>
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1×</option>
+              <option value="1.5">1.5×</option>
+            </select>
+          </div>
+        </div>
+        <div id="message" role="status"></div>
+        <div id="notice"></div>
+      </div>
+    </div>
+    <div class="line listhead">
+      <h2>Cue list</h2>
+      <div class="field">
+        <label for="filter">Filter cues</label>
+        <select id="filter">
+          <option value="all">All cues</option>
+          <option value="turn">Camera only</option>
+          <option value="effect">Effects only</option>
+        </select>
+      </div>
+    </div>
+    <div id="log"></div>
+    <footer>Chart preview with approximate camera motion. Select a cue to seek.</footer>
+  </main>
+  <audio id="audio" preload="metadata"></audio>
+  <script id="track-data" type="application/json">
+    __TRACKS_JSON__
+  </script>
+  <script>
+    const tracks = JSON.parse(document.getElementById("track-data").textContent);
+    const $ = (id) => document.getElementById(id),
+      audio = $("audio"),
+      seek = $("seek"),
+      songs = $("songs"),
+      list = $("log");
+    const subjects = ["Dad", "BF", "Center"],
+      colors = ["#ff8b98", "#68e0dc", "#f9c575"],
+      positions = [225, 675, 450];
+    const clock = (ms) => {
+      const ticks = Math.round(ms / 10);
+      return `${Math.floor(ticks / 6000)}:${((ticks % 6000) / 100).toFixed(2).padStart(5, "0")}`;
+    };
+    // Section and script times round to microseconds. Chart events keep their original precision.
+    const cueTolerance = 0.001;
+    const bpmAt = (ms) => track.tempo.findLast((x) => x.startTime <= ms + cueTolerance)?.bpm ?? track.bpm;
+    const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+    const isMotion = ([, name, prop]) => name === "Set Property" && /^cam(Game|HUD)\.(angle|x|y)$/.test(prop);
+    const secondsAt = (ms, steps) => (steps * 15) / bpmAt(ms);
+    const intro = $("intro"), art = $("art");
+    let track, cues, visible, turns, active, timer, zooms, speedChanges, motion, captions, fades, bars, images, clips;
+    function ease(t, style, direction) {
+      const curve = (v) => {
+        switch (style.toLowerCase()) {
+          case "sine": return 1 - Math.cos((v * Math.PI) / 2);
+          case "quad": return v ** 2;
+          case "quart": return v ** 4;
+          case "circ":
+          case "circular": return 1 - Math.sqrt(1 - v * v);
+          case "elastic": return v <= 0 || v >= 1 ? v : -(2 ** (10 * (v - 1))) * Math.sin((10 * v - 10.75) * 2 * Math.PI / 3);
+          case "expo":
+          case "exponential": return v === 0 ? 0 : 2 ** (10 * (v - 1));
+          case "quint": return v ** 5;
+          default: return v;
+        }
+      };
+      if (direction === "Out") return 1 - curve(1 - t);
+      if (direction === "InOut") return t < 0.5 ? curve(2 * t) / 2 : 1 - curve(2 - 2 * t) / 2;
+      return curve(t);
+    }
+    function zoomAt(ms) {
+      const z = zooms.findLast((item) => item.ms <= ms + cueTolerance);
+      if (!z) return 1;
+      const t = z.seconds ? Math.min(1, Math.max(0, ms - z.ms) / (1000 * z.seconds)) : 1;
+      return z.from + (z.to - z.from) * ease(t, z.style, z.direction);
+    }
+    for (const name of new Set(tracks.map((t) => t.pack))) {
+      const group = document.createElement("optgroup");
+      group.label = name;
+      for (const t of tracks.filter((t) => t.pack === name))
+        group.append(new Option(`${t.name} · ${t.difficulty}`, t.id));
+      songs.append(group);
+    }
+    function load() {
+      audio.pause();
+      intro.pause();
+      intro.hidden = art.hidden = true;
+      track = tracks.find((t) => t.id === songs.value);
+      clips = track.visuals.filter((v) => v[2] === "playVideo");
+      images = track.visuals.filter((v) => v[2] !== "playVideo");
+      if (clips.length) intro.src = clips[0][3];
+      else intro.removeAttribute("src");
+      for (const path of new Set(images.map((v) => v[3]))) new Image().src = path;
+      audio.src = track.src;
+      audio.playbackRate = +$("rate").value;
+      $("message").textContent = "Loading audio…";
+      $("title").textContent = track.name;
+      $("subtitle").textContent = `${track.pack}  /  ${track.difficulty}  /  ${track.bpm} BPM${track.mixed ? "  /  With vocals" : ""}`;
+      turns = track.turns.filter((c) => c.StrumTime < track.duration);
+      const events = track.events.filter((e) => e[0] < track.duration);
+      motion = new Map();
+      for (const event of events.filter(isMotion)) {
+        const key = event[2];
+        if (!motion.has(key)) motion.set(key, []);
+        motion.get(key).push(event);
+      }
+      const effects = events.filter((e) => !isMotion(e));
+      const vertical = motion.get("camGame.y") ?? [];
+      for (const [i, event] of vertical.entries()) {
+        const value = Math.abs(event[3]);
+        if (value > Math.abs(vertical[i - 1]?.[3] ?? 0) && value >= Math.abs(vertical[i + 1]?.[3] ?? 0)) effects.push(event);
+      }
+      const rolls = motion.get("camGame.angle") ?? [];
+      if (!vertical.length) {
+        for (const [i, event] of rolls.entries())
+          if (!i || !event[3] || event[0] - rolls[i - 1][0] > 500) effects.push(event);
+      }
+      captions = events.filter(([, name]) => name === "Afternight Subtitles");
+      fades = events.filter(([, name]) => name === "Afternight Fade Underlay");
+      bars = events.filter(([, name]) => name === "Afternight Bars Underlay");
+      $("lanes").style.display = vertical.length ? "" : "none";
+      speedChanges = effects.filter(([, name, prop]) => name === "Set Property" && prop === "camGame.cameraSpeed");
+      zooms = [];
+      $("stats").textContent =
+        `${turns.length} camera cue${turns.length === 1 ? "" : "s"} · ${effects.length} effect cue${effects.length === 1 ? "" : "s"}`;
+      const late = [];
+      if (track.lateCues) late.push(`${track.lateCues} cue${track.lateCues === 1 ? "" : "s"}`);
+      if (track.lateNotes) late.push(`${track.lateNotes} note${track.lateNotes === 1 ? "" : "s"}`);
+      $("notice").textContent = late.length ? `Beyond the recording · ${late.join(" and ")}` : "";
+      $("length").textContent = ` / ${clock(track.duration)}`;
+      seek.max = track.duration;
+      seek.value = 0;
+      cues = turns.map((c) => ({
+        ms: c.StrumTime,
+        kind: "turn",
+        label: subjects[c.Target],
+        color: colors[c.Target],
+        detail: c.Duration
+          ? `${c.Easing} · ${secondsAt(c.StrumTime, c.Duration).toFixed(2)} s`
+          : c.Easing === "Instant" ? "Instant" : "Camera focus",
+      }));
+      for (const [ms, name, ...args] of effects) {
+        let detail = args
+          .flat()
+          .filter((v) => v !== "")
+          .join(" · ");
+        let label = name;
+        if (name === "Set Camera Zoom" || (name === "Codename Camera Zoom" && args[0][2] !== "camHUD")) {
+          const [smooth, to, , steps, style, direction] = name === "Set Camera Zoom"
+            ? [true, +args[0], null, null, "sine", "InOut"]
+            : args[0];
+          const seconds = steps === null ? +args[1] : smooth ? secondsAt(ms, steps) : 0;
+          zooms.push({ ms, from: zoomAt(ms), to, seconds, style, direction });
+          label = "Set Camera Zoom";
+          detail = `${to.toFixed(2)}× · ${+seconds.toFixed(4)} s`;
+        }
+        if (name === "Set Property" && args[0] === "camGame.cameraSpeed") {
+          label = "Camera speed";
+          detail = args[1] >= 100 ? "Instant" : `${args[1]}×`;
+        }
+        if (isMotion([ms, name, ...args])) {
+          label = args[0] === "camGame.y" ? "Note bounce" : "Stage tilt";
+          detail = `${args[1]}${args[0] === "camGame.y" ? " px" : "°"}`;
+        }
+        if (name === "Afternight Bars Underlay") {
+          label = "Cinematic bars";
+          detail = `${args[0] ? "Show" : "Hide"} · ${args[1]} s`;
+        }
+        if (name === "Afternight HUD Fade" || name === "Afternight Game Fade") detail = `${args[0] ? "Show" : "Hide"} · ${args[1]} s`;
+        if (name === "Afternight Fade Underlay") detail = `${args[1] * 100}% black · ${args[0]} s`;
+        if (name === "Afternight Subtitles" && !args[0]) detail = "Clear";
+        if (name === "onBeat") detail = "Idle animation · skipped";
+        if (name === "Add Camera Zoom" && !detail) detail = "Game +0.015 · HUD +0.03";
+        if (name === "HScript Call") detail += " · skipped";
+        cues.push({ ms, kind: "effect", label, color: "#daff76", detail });
+      }
+      cues.sort((a, b) => a.ms - b.ms);
+      $("filter").value = "all";
+      refresh();
+      waveform();
+      render(0);
+    }
+    function refresh() {
+      visible = cues.filter((c) => $("filter").value === "all" || c.kind === $("filter").value);
+      active = -2;
+      list.replaceChildren();
+      for (const c of visible) {
+        const row = document.createElement("button");
+        const time = document.createElement("time"),
+          name = document.createElement("span"),
+          detail = document.createElement("span");
+        time.textContent = clock(c.ms);
+        name.textContent = c.label;
+        name.style.color = c.color;
+        detail.className = "detail";
+        detail.textContent = c.detail;
+        row.append(time, name, detail);
+        row.onclick = () => go(c.ms);
+        list.append(row);
+      }
+      if (!visible.length)
+        list.innerHTML = '<p style="padding:16px" class="muted">No effects during this recording.</p>';
+      render(audio.currentTime * 1000);
+    }
+    function waveform() {
+      const canvas = $("wave"),
+        w = canvas.clientWidth,
+        h = canvas.clientHeight,
+        scale = window.devicePixelRatio || 1;
+      canvas.width = w * scale;
+      canvas.height = h * scale;
+      const g = canvas.getContext("2d");
+      g.scale(scale, scale);
+      const x = (t) => (w * t) / track.duration;
+      for (const [i, c] of turns.entries()) {
+        const start = x(c.StrumTime),
+          end = x(turns[i + 1]?.StrumTime ?? track.duration);
+        g.fillStyle = colors[c.Target];
+        g.globalAlpha = 0.14;
+        g.fillRect(start, 4, end - start, h - 13);
+        g.globalAlpha = 1;
+        g.fillRect(start, 4, Math.max(end - start - 1, 1), 5);
+        g.fillStyle = colors[c.Target] + "b8";
+        g.save();
+        g.beginPath();
+        g.rect(start, 12, end - start, h - 23);
+        g.clip();
+        const step = w / track.peaks.length;
+        for (let j = Math.floor(start / step); j < Math.ceil(end / step); j++) {
+          const v = track.peaks[j] * 0.27;
+          g.fillRect(j * step, 42 - v, Math.max(step - 0.45, 0.75), 2 * v);
+        }
+        g.restore();
+      }
+      g.fillStyle = "#daff76";
+      for (const c of cues) if (c.kind === "effect") g.fillRect(x(c.ms), h - 8, 2, 7);
+    }
+    function renderStage(ms) {
+      const quiet = reduceMotion.matches && !audio.paused;
+      const current = (items) => items?.findLast(([time]) => time <= ms + cueTolerance);
+      const sample = (key) => current(motion.get(key))?.[3] ?? 0;
+      const x = sample("camGame.x"), y = sample("camGame.y"), tilt = sample("camHUD.angle"), roll = sample("camGame.angle");
+      $("lanes").setAttribute("transform", quiet ? "" : `translate(${x} ${y}) rotate(${tilt} 450 175)`);
+      $("stageRoll").setAttribute("transform", quiet ? "" : `rotate(${roll} 450 125)`);
+      const metrics = [];
+      if (motion.has("camGame.y")) metrics.push(`Notes ${+y.toFixed(1)} px`, `HUD ${+tilt.toFixed(1)}°`);
+      if (motion.has("camGame.angle")) metrics.push(`Stage ${+roll.toFixed(1)}°`);
+      $("motion").textContent = metrics.join(" · ");
+      $("caption").textContent = current(captions)?.[2] ?? "";
+      const fade = current(fades);
+      const progress = (cue, seconds) => seconds > 0 ? Math.min(1, Math.max(0, ms - cue[0]) / (seconds * 1000)) : 1;
+      const black = fade ? 1 - fade[3] + (2 * fade[3] - 1) * progress(fade, fade[2]) : 0;
+      $("shade").setAttribute("opacity", quiet ? 0 : black);
+      const bar = current(bars);
+      const last = bar ? bars[bars.indexOf(bar) - 1]?.[2] ?? 0 : 0;
+      const h = bar && !quiet ? 1.2 * (last + (bar[2] - last) * progress(bar, bar[3])) : 0;
+      $("bars").setAttribute("d", `M0 0h900v${h}H0zM0 240h900v-${h}H0z`);
+      const image = !quiet && images.findLast(([start, end]) => start <= ms + cueTolerance && ms < end);
+      art.hidden = !image;
+      if (image) {
+        if (art.getAttribute("src") !== image[3]) art.src = image[3];
+        art.alt = image[2];
+        const t = (ms - image[0]) / (image[1] - image[0]);
+        art.style.opacity = image[2] === "Screamers" ? 0.3 : image[2] === "PopUp" ? 1 - t : 1;
+        art.style.transform = image[2] === "Tinky" ? `scale(${0.01 + t ** 5})` : "";
+      }
+      const clip = clips.findLast(([start, end]) => start <= ms + cueTolerance && ms < end);
+      intro.hidden = quiet || !clip;
+      if (intro.hidden || audio.paused) intro.pause();
+      if (!intro.hidden) {
+        if (intro.getAttribute("src") !== clip[3]) intro.src = clip[3];
+        const rate = clip[3].endsWith("morado_cutscene.mp4") ? 0.9 : 1;
+        let seconds = (ms - clip[0]) * rate / 1000;
+        if (clip[3].endsWith("fire.mp4") && intro.duration) seconds %= intro.duration;
+        if (Math.abs(intro.currentTime - seconds) > (audio.paused ? 0.01 : 0.12)) intro.currentTime = seconds;
+        intro.playbackRate = audio.playbackRate * rate;
+        if (!audio.paused && intro.paused && !intro.ended && !intro.error) intro.play().catch(() => {});
+      }
+    }
+    function render(ms) {
+      renderStage(ms);
+      seek.value = ms;
+      seek.setAttribute("aria-valuetext", clock(ms));
+      $("now").textContent = clock(ms);
+      const i = Math.max(
+          0,
+          turns.findLastIndex((c) => c.StrumTime <= ms + cueTolerance),
+        ),
+        c = turns[i],
+        next = turns[i + 1];
+      const target = c.Target,
+        bpm = bpmAt(ms),
+        from = positions[turns[Math.max(0, i - 1)].Target];
+      const speed = speedChanges.findLast(([time]) => time <= c.StrumTime + cueTolerance)?.[3] ?? 1;
+      const elapsed = Math.max(0, ms - c.StrumTime) * speed,
+        fraction =
+          audio.paused || reduceMotion.matches || c.Easing === "Instant" || speed >= 100
+            ? 1
+            : c.Duration
+              ? ease(Math.min(1, elapsed / (1000 * secondsAt(c.StrumTime, c.Duration))), c.Easing, c.EasingDirection)
+              : 1 - Math.exp(-elapsed / 230);
+      const previous = turns[Math.max(0, i - 1)].Position;
+      const offset = (axis) => reduceMotion.matches && !audio.paused ? 0 :
+        ((previous?.[axis] || 0) * (1 - fraction) + (c.Position?.[axis] || 0) * fraction);
+      const x = from + (positions[target] - from) * fraction + offset("X") * 0.5;
+      document.documentElement.style.setProperty("--accent", colors[target]);
+      $("frame").setAttribute("transform", `translate(${x},${125 + offset("Y") * 0.24})`);
+      $("focus").textContent = `${subjects[target]} · ${i + 1}/${turns.length}`;
+      for (let n = 0; n < 3; n++) $("pos" + n).classList.toggle("active", n === target);
+      $("next").textContent = next
+        ? `Next · ${subjects[next.Target]} at ${clock(next.StrumTime)}`
+        : "Final focus";
+      $("jump").disabled = !next;
+      $("prev").disabled = ms < 1;
+      let pulse = 0,
+        shake = false;
+      for (const [time, name, a] of track.events) {
+        if (time > ms + cueTolerance) break;
+        if (name === "Add Camera Zoom") pulse += (a === "" ? 0.015 : +a) * Math.exp((time - ms) / 180);
+        if (name === "Screen Shake") shake = ms < time + 1000 * parseFloat(a);
+      }
+      $("readout").textContent = `${shake ? "SHAKE · " : ""}${bpm} BPM · ${(zoomAt(ms) + pulse).toFixed(2)}×`;
+      const idx = visible.findLastIndex((v) => v.ms <= ms + cueTolerance);
+      if (active !== idx) {
+        const time = visible[idx]?.ms;
+        for (const [j, node] of Array.from(list.children).entries())
+          node.classList.toggle("current", time !== undefined && Math.abs(visible[j].ms - time) <= cueTolerance);
+        active = idx;
+        if (list.contains(document.activeElement)) return;
+        if (idx >= 0)
+          list.scrollTop = Math.max(
+            0,
+            list.children[idx].offsetTop - list.firstElementChild.offsetTop - list.clientHeight * 0.45,
+          );
+        else list.scrollTop = 0;
+      }
+    }
+    function go(ms) {
+      ms = Math.max(0, Math.min(ms, track.duration));
+      render(ms);
+      audio.currentTime = ms / 1000;
+    }
+    function tick() {
+      render(audio.currentTime * 1000);
+      if (!audio.paused) timer = requestAnimationFrame(tick);
+    }
+    audio.onplay = () => {
+      $("play").textContent = "Ⅱ Pause";
+      cancelAnimationFrame(timer);
+      tick();
+    };
+    audio.onpause = () => {
+      $("play").textContent = "▶ Play";
+      cancelAnimationFrame(timer);
+      render(audio.currentTime * 1000);
+    };
+    audio.onended = () => render(track.duration);
+    audio.onloadedmetadata = () => {
+      $("message").textContent = "";
+      audio.playbackRate = +$("rate").value;
+    };
+    audio.onerror = () => {
+      $("message").textContent = "Audio unavailable here. Open the HTML locally or scrub the waveform.";
+    };
+    $("play").onclick = async () => {
+      if (!audio.paused) return audio.pause();
+      try {
+        await audio.play();
+      } catch {
+        $("message").textContent = "Open this file locally for audio. You can still scrub the timeline.";
+      }
+    };
+    $("rate").onchange = () => (audio.playbackRate = +$("rate").value);
+    $("jump").onclick = () =>
+      go(turns.find((c) => c.StrumTime > +seek.value + 0.51)?.StrumTime ?? track.duration);
+    $("prev").onclick = () => go(turns.findLast((c) => c.StrumTime < +seek.value - 1)?.StrumTime ?? 0);
+    seek.oninput = () => go(+seek.value);
+    songs.onchange = load;
+    $("filter").onchange = refresh;
+    songs.value = tracks.find((t) => t.id.endsWith("/mesmerized.mesmerized"))?.id ?? tracks[0].id;
+    load();
+    new ResizeObserver(() => {
+      waveform();
+      active = -2;
+      render(audio.currentTime * 1000);
+    }).observe($("wave"));
+  </script>
+</html>

@@ -1,4 +1,8 @@
-# Local Codename pack loader for Afternight (Frost)
+# Local Codename and Psych pack loader for Afternight
+
+Loader 1.3.2 adds custom stage maps, mid-song map swaps, cue placement and
+opacity, a hidden floor under the solo spots, and softer room lighting. The
+standalone Studio player is documented in the [stage rehearsal section](../README.md#stage-rehearsal-in-roblox-studio).
 
 `fnfmodtest_loader.luau` adds the imported Codename pack as a **PFN Custom
 Songs** category in Afternight's native song selector and plays the selected
@@ -88,8 +92,9 @@ loader.uninstall("FrenemySongs")          -- remove one pack; uninstall() remove
    `SoundNames={"Instrumental","VoicesBF","VoicesOpp"}`, `MainSound="Instrumental"`.
    The native category uses the pack title and local pack icon; song rows
    and the solo bot HUD icon use the song's imported head icon when present.
-5. A polling scheduler (50 ms) dispatches `pfnEvents` and the health hook
-   (below); a watcher ends the song at the audio clock via `endSong(true)`.
+5. Charts from converter 1.2 use Afternight's song clock for camera turns
+   and native effects. The 50 ms scheduler handles remaining `pfnEvents`
+   and the health hook. A watcher ends the song at the audio clock via `endSong(true)`.
    After a short results grace it auto-cleans and reopens the solo selector
    (when still on the spot) so another song can be picked without restarting;
    `play()` also auto-cleans a previous finished run. Manual `stop()` does
@@ -106,19 +111,163 @@ keys (`NetworkFunctions`+`songIds`, `loadedSong`+`inSong`,
 the wrong place, non-idle/non-empty pools, a playing song player, foreign
 registry/category slots, and missing executor APIs.
 
-## Event ports and health hook
+## Solo board and bot avatars
 
-- **BPM Change**: native (converter already emits top-level `bpmChanges`);
-  the runtime does not re-dispatch it.
-- **Camera Movement**: `globals.doCamEvent({Target=..., Position=Vector2.zero})`
-  plus `globals.setTarget(target)` when present. The pack's one-second custom
-  camera tween is not reproduced; Afternight receives the target directly.
-- **Camera Modulo Change** → `"Codename Camera Bop"`, **Play Animation** →
-  `"Codename Play Animation"`, **Scroll Speed Change** →
-  `"Codename Scroll Speed Change"`, via `globals.triggerEvent` /
-  `EventManager.callEvent`, each dispatched under `pcall` and counted. (The
-  Afternight scroll handler reads params\[2..5\] as speed/steps/ease/dir and
-  treats the speed as absolute; the Codename params\[1\] flag is not ported.)
+During an imported Solo song, the selected Speaker shows the pack title,
+song title and difficulty. For example, the board reads
+`FNF x Gameoverse - Game Guardians (Normal)`. It uses the manifest title
+even when the internal category has a shorter name. The opponent portrait
+goes on the side opposite the player. The original title and portrait return
+when the match ends, unless another match has already changed them.
+
+Blank bots use the username, user ID or outfit ID in **Bot Settings**. An
+explicit choice takes priority over a cached description. With an empty
+choice or `0`, the bot can reuse its match outfit or the game's friend
+selection. The opponent, emote character, song slots and Duo or Trio animation
+partners have separate settings. A replacement animation rig gets its own
+appearance check. The loader skips player characters, hidden characters and
+rigs that opt out of avatar descriptions.
+
+The match report records `soloBoard` and `avatars` by role. `waiting-for-rig`
+means the bot model hasn't appeared yet. `unresolved` means the selected
+name or ID could not be resolved. `fetch-failed` and `apply-failed` include
+the Roblox error. `clothing-missing` means the avatar update returned but
+the expected clothing or accessories were missing. The board can still show
+the song if a bot fails to load.
+
+Both one-shots started on Normal in Afternight with the earlier loader. In
+those matches the board still showed Bopeebo and the opponent was blank.
+Roblox Studio verified the new presentation with R6 and R15 rigs, both
+player sides, a replacement rig, and all 32 exported difficulty labels.
+
+Loader 1.1.1 was then run live in Afternight. Blueballed on Normal showed
+`Pibby Rescripted - Blueballed (Normal)` on the selected Speaker, with the
+opponent applied from the configured username and its board portrait set.
+The match report recorded `soloBoard: shown` and an applied opponent avatar.
+
+## Custom 3D stage maps (loader 1.2.0)
+
+Converter 1.5 difficulties carry a `scene` (layered reference art plus timed
+image/video cues), and `PFNCustomSongs/StageMaps/index.json` maps each
+pack/song/difficulty to a model (`<Map>.rbxmx`, with `<Map>.png` when the
+model has a backdrop decal). At play time the loader resolves the map,
+instantiates it with `game:GetObjects(getcustomasset(...))`, clones it under
+`workspace.PFNCustomSongsStage` (never `workspace.Stages`), pivots and scales
+it (1.5x) to the selected Speaker's pivot with its floor seated under the
+song rigs, and adds two overhead point lights. It hides the booth meshes
+(`Internals.Speaker`/`Speaker_Outline`/`Bolts`, the same set
+`MapService:HideSpeaker` toggles) and the hologram screen, and parks
+`workspace.Map`/`workspace.Shop` exactly as `MapService:CreateStage` does.
+Native `Spots`/`Cameras` are unchanged, so rig placement and camera control
+stay Afternight's. Image cues play through the event overlay on the song
+clock; pre-roll cues use wall-clock time until the song clock reaches zero.
+Video cues cannot load through Frost custom assets in the live client
+(verified with direct, preload, and write-custom-asset variants); they are
+counted in the report instead of blocking the song.
+
+The report records `stageScene` (`present`, `map`, `parts`, `bgChanges`,
+`cuesTotal`, `cuesFailed`, `prerollMs`, `error`). A missing map, model, or
+cue never blocks playback. Teardown (step `custom-stage`) restores booth and
+hologram transparency (the hologram value is captured before `loadSong`),
+reparents `Map`/`Shop`, and destroys the clone and its folder. On a natural
+finish the watcher restores before calling `endSong`, so `clearUp` sees the
+lobby again. If a run still leaves the local character falling far below the
+stage, `stop()` teleports it back to a lobby spawn with zero velocity.
+
+Verified live on 2026-12-15: Chickensandwich (generic room) and Scream
+(Mustard) presented their maps with the lobby enclosed, and stop/restore
+left the character standing, the hologram visible, and `Map`/`Shop` back in
+Workspace.
+
+## Camera and event delivery
+
+Rebuild older charts to get these changes. Each difficulty's manifest
+`stats.cameraCues` and `stats.nativeEffects` count scheduled cues. Runtime
+event counters cover only `pfnEvents`. The full source list is in
+`import-report.json` under `charts[].sourceEvents`. An exact match across a
+chart and its sibling `events.json` plays once per pair. Repeated effects
+within one file and different effects at the same time are preserved.
+
+Psych difficulties use the chart's declared song name to find the matching
+recording and external events. Five Frenemy Raffi charts under the base
+song folders refer to a second folder. For example, `shh.raffi` uses the
+128.83 s `shhr` recording and its credit at 22.59 s. The report identifies
+each difficulty's `audioFolder` and `eventsFile`.
+
+### Psych 1.x one-shots
+
+Converter 1.3 reads both flat and nested song objects. `psych_v1` and
+`psych_v1_convert` charts assign lanes 0 through 3 to BF throughout the song.
+The converter swaps the two banks in opponent sections to keep the same singer
+and direction in Afternight. It preserves the original timestamps, hold lengths,
+note types and scroll speeds. `sourceLaneMode` records the input convention.
+
+The [one-shot imports](../README.md#one-shot-packs) each have a separate
+manifest. The loader reads one folder per category. Adding the files to disk
+doesn't refresh an open selector.
+
+| Category | Pack folder | Chart files |
+| --- | --- | --- |
+| Pibby Rescripted | `PFNCustomSongs/PibbyImport` | `blueballed.easy`, `blueballed.normal`, `blueballed.hard` |
+| FNF x Gameoverse | `PFNCustomSongs/GameoverseImport` | `game-guardians.normal` |
+
+Blueballed uses `camera_target` for holds and snaps. The `all` target holds
+center. Release tokens such as `x` resume the current section. `camera tween`
+and `Camera zoom with tween` use the tempo at the cue to convert seconds to
+steps. Camera and HUD zoom pulses approximate the original shader.
+
+Game Guardians uses its chart and `events.json`. The bars sit behind the notes.
+The converter samples the HUD bounce eight times per beat and resets the
+position and angle at the end of the sequence. Each offset is emitted on
+both `camGame.y` (notes frame) and `camHUD.y` (HUD overlay), because
+Afternight rotates both frames by `camHUD.angle` but translates them from
+different properties. The source stage's individual
+icon animations, videos and shaders depend on the original engine. Character
+changes use the supplied health icons.
+
+The existing loader applies its own 0.03 health drain per opponent note when
+health exceeds 0.2. Game Guardians on Normal uses 0.01 in `health drain.lua`.
+The supplied Blueballed scripts contain no equivalent drain. The converted
+charts preserve note timing, but health can fall faster than in either mod.
+
+### Event types
+
+- **Camera turns** use `song.camEvents`. Target 0 is Dad, 1 is BF and 2 is the
+  center of the stage. The chart sets an initial target at 0 ms. A second
+  cue at the same time wins and an unchanged focus keeps its current pan.
+  The game's camera movement and zoom settings still apply.
+- **Psych** follows `mustHitSection` and prioritizes `gfSection` for center
+  shots. Timing uses the actual section lengths and tempo changes, including
+  empty sections. `Duet Cam` and `Cam Both` hold center, then return to the
+  current section. `Camera Follow Pos` approximates a forced 2D position with
+  center framing until both coordinates clear. The reviewed `Shh` and `Shhr`
+  camera scripts select a fixed center shot via their file hashes.
+- **Codename** resolves `Camera Movement` by strumline index, including
+  reversed sides. Gumballs' reviewed camera script selects one-second linear
+  pans measured in tempo-relative steps. Other charts can specify easing,
+  duration and offsets directly. The converter only checks script hashes.
+- **Native effects** use `song.events`. Psych zoom, shake, lighting, scroll
+  speed and animation cues pass separate values. Frenemy's `Set Cam Zoom`
+  uses the ratio to the source stage's `defaultZoom` where available.
+  Codename camera bops, animation and scroll changes keep their parameter
+  arrays. A zero-duration scroll change applies immediately. Animation
+  playback depends on the active rig. BPM changes use `bpmChanges`.
+- **Local effects** include song credits, icon swaps and overlays. `Image Flash`
+  uses a white flash in place of the original image. `Philly Glow` uses the
+  game's Blammed Lights effect. Full stage scripts and rigs are omitted.
+
+### Visual checks at normal playback speed
+
+| Song | Expected camera and effects |
+| --- | --- |
+| `paco` | Center at the start, Dad at 3.2 s, BF at 9.6 s, Dad at 16 s. |
+| `shelixir` (Normal) | Dad at the start, BF at 3.2 s, Dad at 6.4 s. Lights at 37.6 s, one zoom pulse at 38.4 s. |
+| `shungover` (Normal) | Center from 43.2 to 57.6 s with a shake at 44.8 s, then Dad. An eight-second zoom starts at 59.2 s. |
+| `shh` and `shhr` | Center throughout. |
+| `blueballed` (all difficulties) | Start centered, BF at 2 s, Dad at 8.324 s. Pan to BF at 13.179 s over 0.7 s. Hold center from 75.087 to 102.659 s. |
+| `game-guardians` (Normal) | BF at 9.6 s, Dad at 10.286 s. Tempo drops to 140 BPM at 76.114 s and returns to 175 at 106.971 s. The first set of bars runs from 76.971 to 107.657 s. |
+
+### Other local callbacks
 - **HScript Call**: whitelist only — `beatSwitch("0".."4")` and
   `tankShoot("")` are counted no-ops (no Afternight stage port exists without
   imported stage assets). Input is never evaluated; anything else is counted
@@ -132,11 +281,13 @@ registry/category slots, and missing executor APIs.
 
 ## Limitations (not imported, not proven)
 
-- No stages, full character rigs, dialogue, shaders, cutscenes, pause menus,
-  or pack scripts (Haxe/HScript/Lua are never executed). Song head icons and
+- Full character rigs, dialogue, and shaders are not imported; see
+  [Custom 3D stage maps](#custom-3d-stage-maps) for the stage and cue support
+  that exists. Pack scripts (Haxe/HScript/Lua) are never executed. Song head icons and
   the countdown-GF presentation are imported (countdown steps are static
   first-frame crops with the pack's 3/2/1/Go sounds, not the animated
-  sprite), but in-world bot/player bodies remain Afternight's default rigs.
+  sprite). Afternight supplies the animation rigs. The [Solo avatar update](#solo-board-and-bot-avatars)
+  dresses blank bots using Roblox avatars.
   Firebrand's tank callbacks remain counted no-ops until stage support exists.
 - Selector preview audio is local: install attaches each imported song's
   Inst/Voices (or split stems) as `Content` on the registry entry that
@@ -165,5 +316,5 @@ registry/category slots, and missing executor APIs.
 - If no Normal-like difficulty type exists, install registers one
   (`addDifficulty`); uninstall removes the category/registry/hooks but an
   added difficulty type stays registered (no removal API).
-- Coach/GF strumline (Codename target 2) notes are not in the converted
-  charts; camera target 2 is passed through to `doCamEvent` as-is.
+- Extra nonempty strumlines are unsupported. Center shots use the shared
+  stage camera even when a third character is absent.
