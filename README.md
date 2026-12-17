@@ -18,12 +18,18 @@ The [offline converter](converters/codename_to_afn.py) imports Codename and
 Psych Engine charts. See [camera and event delivery](runtime/README.md#camera-and-event-delivery)
 for the timing rules, supported effects, and example turns.
 
-The [1.7.0 candidate](docs/1.7/README.md) uses converter **1.9.0**.
-It adds collectible Custards, Mesmerized note movement, timed health
-changes and higher-resolution cutscenes. The [release checklist](TODO.md)
-tracks verification. The installed build uses **loader 1.6.0 and converter 1.8.10 packs**.
+The [latest verified installation](evidence/parity-1.7.0/verification.json)
+uses **loader 1.7.0 and converter 1.9.0 packs**. All 26 preflight checks
+passed. The loader listed 97 songs across 14 categories with zero preview
+failures. The session ended idle before anyone played a song. The
+[release checklist](TODO.md) tracks the remaining live playback checks.
 
-The [temporary Frost test](evidence/parity-wave2/frost-playtest.json) started
+[Version 1.7.0](docs/1.7/README.md) adds collectible Custards, Mesmerized
+note movement, timed health changes and higher-resolution cutscenes.
+Use the [pack comparison](docs/1.7/README.md#check-and-update-pack-files)
+to check for missing or changed files. It lists retained files separately.
+
+The [earlier Frost test](evidence/parity-wave2/frost-playtest.json) started
 five songs with loader 1.6.1. Four short runs used older packs. Yuh used
 the candidate chart, but its temporary copy lacked the intro video and
 the observer missed the arrow reveal. The session restored loader 1.6.0.
@@ -125,8 +131,8 @@ The report in each pack lists the source events and any approximations.
 - Mesmerized combines a vertical bounce with alternating HUD tilt at
   37.895–58.105 s and 107.368–125.053 s. The tilt doubles from 2° to 4° in
   the second chorus. The original `back.json` lacks a comma. The converter
-  recognizes that file by hash and uses its 0.9 zoom. It preserves custom note
-  types but omits their scripted trajectories and the `onBeat` idle restart.
+  recognizes that file by hash and uses its 0.9 zoom. Version 1.7.0 applies
+  two [movement patterns](docs/1.7/gimmicks.md) to 185 note heads.
 
 ## Preview camera turns and effects
 

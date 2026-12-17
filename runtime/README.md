@@ -1,9 +1,11 @@
 # Local Codename and Psych pack loader for Afternight
 
-The working source is loader **1.7.0** with **1.9.0** packs. The installed version is **1.6.0**
-with converter **1.8.10** packs. The [temporary playback checks](../docs/PARITY_WAVE2.md#frost-playback)
-covered a partial Yuh candidate and four short runs with the older packs.
-The [1.7.0 report](../docs/1.7/README.md) covers the changes and what the rehearsal can verify.
+The [last verified installation](../evidence/parity-1.7.0/verification.json)
+matches the working loader **1.7.0** and converter **1.9.0** packs.
+Preflight passed all 26 checks. All 14 categories installed, 113 previews
+loaded and `listSongs()` returned 97 songs. The session ended idle without
+playing a song. The [1.7.0 report](../docs/1.7/README.md) covers the Studio
+rehearsal and the remaining live checks.
 
 For Nocturnal Protocol, each successful Custard head earns one pickup and
 0.23 additional health up to the health cap. Ten pickups at 197.053 s
@@ -13,7 +15,12 @@ Reduced motion turns off their displacement and the background videos.
 
 ## Installed build and earlier playback
 
-Loader 1.6.0 includes the polished Studio map library: 89 individually lit 3D
+The [pack comparison](../docs/1.7/README.md#check-and-update-pack-files)
+verified 3,444 files and identified 52 extra files from older releases.
+The [earlier playback checks](../docs/PARITY_WAVE2.md#frost-playback)
+covered a partial Yuh candidate and four short runs with older packs.
+
+Loader 1.6.0 introduced the Studio map library with 89 individually lit 3D
 maps across 18 palettes, plus the four Aire sprite-only placeholder entries.
 It reads the lighting profiles stored on the models, preserves authored colors,
 shadows and lamps, and supports the larger model files. All 113 chart routes
@@ -25,13 +32,13 @@ lanterns, Mesmerized portals and Firebrand's eight kiln lights. Lighting changes
 use the song clock. Reduced motion keeps decorative motion and pulses steady.
 Stop restores captured lighting, post effects and atmosphere settings.
 
-The models were exported from the saved `build/StageRehearsalFull.rbxlx` without
-rebuilding the Studio place. Use `tools/export_studio_maps.py` for future exports
-and `tools/deploy_stage_maps.py` to promote an export with backups and hash checks.
-`build/live-deployment-1.6.0.json` records this promotion; all pack, chart and audio
-files were left unchanged. Loader 1.6.0 is installed in all 14 live categories.
+`tools/export_studio_maps.py` exported the models from the saved
+`build/StageRehearsalFull.rbxlx`. The 1.6.0 map promotion used
+`tools/deploy_stage_maps.py` and kept all pack, chart and audio files intact.
+`build/live-deployment-1.6.0.json` records that map update. The 1.7.0
+installation kept the routing index and all 93 models.
 
-Verification passed 174 automated tests, model loading for all 93 entries,
+The 1.6.0 checks covered 174 automated tests, model loading for all 93 entries,
 248 runtime boundary samples across 62 map changes, reduced-motion checks on
 seven reactive maps and focused 2x playback checks for Backrooms, Ena, Paco,
 Mesmerized, Shelixir and Firebrand. These are model/state and sampled playback

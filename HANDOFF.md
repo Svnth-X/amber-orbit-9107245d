@@ -2,9 +2,29 @@
 
 ## Current work, 2026-12-17
 
-### 1.7.0 local candidate
+### 1.7.0 installation
 
-Start with [TODO.md](TODO.md) and the [1.7.0 build report](docs/1.7/README.md). The local checkpoint pairs loader and Studio player 1.7.0 with converter 1.9.0. The installed versions are 1.6.0 and 1.8.10. Keep the authored `build/StageRehearsalFull.rbxlx` and `build/StageMaps/` as the source of the rehearsal rooms. The prior 1.6.1 candidate supplies the reference inventory.
+Start with [TODO.md](TODO.md) and the [1.7.0 report](docs/1.7/README.md). The user installed loader **1.7.0** and converter **1.9.0** packs in Project: Afternight v1028 with Frost 3.8.0. The loader matches local commit `4f9fa43`. The [verification record](evidence/parity-1.7.0/verification.json) includes the installed file hashes and the scope of the live check.
+
+`build/restart-1.7.0-install-verification.json` records 26 passing preflight checks, 14 installed categories and 113 successful previews with zero failures. The final check counted 97 songs in both the registry and `listSongs()`. The loader was idle with the guard inactive and zero calls blocked. The session ended without playing a song. Live 1.7.0 playback remains open.
+
+`build/live-deployment-1.7.0.json` records 1,555 additions, 1,087 replacements and 802 identical files. The previous loader, all 1,087 replaced files, `plan.json` and `receipt.json` are in `%LOCALAPPDATA%\Temp\opencode\pre-1.7.0-dz22ilxf\`. Their hashes match the saved inventory and receipts. All 93 map models and the routing index match the candidate.
+
+Use the [pack comparison](docs/1.7/README.md#check-and-update-pack-files) after each build. All 3,444 candidate files matched in the installed library. The extra 52 files are nine old countdown images and Chromokopia pages 170 through 212. The pack tool keeps those files separate from the 3,444 it verifies. It also preserves unrelated files in the same folders.
+
+The nine [pack update tests](tests/test_promote_packs.py) brought the offline suite to 360 passing tests. A separate replay in a temporary library reproduced the 1,941 original file hashes from `plan.json`. With `--packs-first`, the tool preserved the 1.6.0 loader, copied exactly 862,962,614 bytes and backed up all 1,087 replacements. All 3,496 resulting pack files matched the installed library. A second run copied zero bytes and created no backup.
+
+#### Pack update checks
+
+- PASS (R-02, R-15, R-16, R-37, copy checklist). The release notes give the installed versions first and name the comparison command and its options. The added lines contain no em dashes.
+- PASS (R-17, R-18, R-36, R-38, C-5). The file counts and hashes match the deployment plan and both receipts. The notes distinguish installation from live playback.
+- PASS (R-24, R-35). All 108 local links, including 17 section anchors, resolved. The temporary upgrade matched the installed inventory, and the interrupted-copy test restored the original library.
+- PASS (R-31, comment checklist). The copy-order comment explains why the tool publishes manifests after media and charts.
+- Visual design, controls and layout fall outside this pack and documentation update.
+
+### 1.7.0 offline and Studio checks
+
+Keep the authored `build/StageRehearsalFull.rbxlx` and `build/StageMaps/` as the source of the rehearsal rooms. The prior 1.6.1 candidate supplies the reference inventory.
 
 The standalone loader startup check used Luau with a local substitute for `Color3.fromRGB` and `Color3.fromHex`. The module returned version 1.7.0 in the idle phase. The full test suite also uses local mod folders, generated builds and captured fixtures outside the Git checkpoint.
 
@@ -12,7 +32,7 @@ The [verified candidate](evidence/parity-1.7.0/verification.json) is `build/pari
 
 Open `verified-studio/StageRehearsalCandidate.rbxlx` inside the candidate to play. The test copy in the same folder matches the build receipt. Studio saved and closed that local test place after Play stopped. The reserialized XML is retained as `StageRehearsalChecks.studio-saved.rbxlx` with the same player source and all 113 track values. The simulator returned to the default device and automatic graphics with memory simulation disabled. Its inactive memory tier displayed 28 GB after the switch and 4 GB before it.
 
-Live playback remains open. Memory Card needs matching audio through 169.929 seconds. The current recording ends at 114.857 seconds. The Studio warning for asset 203785492 also appeared three times on a clean Baseplate.
+Memory Card needs matching audio through 169.929 seconds. The current recording ends at 114.857 seconds. The Studio warning for asset 203785492 also appeared three times on a clean Baseplate.
 
 #### Scoped delivery checks for 1.7.0
 
@@ -24,9 +44,9 @@ Live playback remains open. Memory Card needs matching audio through 169.929 sec
 
 ### Wave 2 playback and historical files
 
-**Installed** loader 1.6.0 and converter 1.8.10 packs. **Candidate** loader 1.6.1 and converter 1.8.11 packs. The temporary test ended with 14 categories, 97 songs, zero failed reinstalls and the player idle. No permanent deployment took place. Baseline `ff46c7b1b6ee3674ee8372ef5c197ed8dc6c12c0` remains local and unpushed.
+Wave 2 tested loader 1.6.1 and converter 1.8.11 against the previous 1.6.0 / 1.8.10 installation. The temporary test restored the older installation with 14 categories, 97 songs, zero failed reinstalls and the player idle. Baseline `ff46c7b1b6ee3674ee8372ef5c197ed8dc6c12c0` remains local and unpushed.
 
-- [Frost results](evidence/parity-wave2/frost-playtest.json) cover five starts in place version 1028. The candidate Yuh chart fired both player-alpha events at 2×. The test copy lacked the intro manifest and the observer collected zero receptor samples. The installed storyboard contains the manifest and all 37 pages. Bullshit, Shelixir, Friedrice and Firebrand each ran for five seconds after startup at 1× with the old packs. All four stopped and reopened the selector. Those manifests lack the new health rules. Cleanup removed the scratch pack and six transfer files and stopped the transfer server.
+- [Frost results](evidence/parity-wave2/frost-playtest.json) cover five starts in place version 1028. The candidate Yuh chart fired both player-alpha events at 2×. The test copy lacked the intro manifest and the observer collected zero receptor samples. The 1.8.10 storyboard contained the manifest and all 37 pages. Bullshit, Shelixir, Friedrice and Firebrand each ran for five seconds after startup at 1× with the old packs. All four stopped and reopened the selector. Those manifests lack the new health rules. Cleanup removed the scratch pack and six transfer files and stopped the transfer server.
 - [Studio results](evidence/parity-wave2/studio-playtest.json) record **2,791 checks with zero failures** on `build/parity-wave2-1.6.1/verified-studio-wave2/StageRehearsalCandidate.rbxlx`. [The test](tests/rehearsal_studio.luau) loaded and stopped 113 charts, checked 62 map changes in both directions and tested 12 endings and replays after seeking near the end. It verified 1,177 pages from 30 clips, 27 audio players, one pilot and 40 visible images. A separate run verified both Nocturnal endings. Eight additional image paths fall beyond the Chromokopia and Izzy Song recordings.
 - Focused Studio checks covered all nine Firebrand kiln switches, first-hit health on six charts, Yuh's muted reveal and reset, Verbalase's receptor restore, Bullshit visibility, Friedrice's opening, Morado's 0.9× clock, Shelixir audio and playback controls. The iPhone 7 simulator at 666×374 showed four nonoverlapping 44×216 px pads and buttons at least 70×44 px. Play stopped and the simulator closed. The device, Play quality, saved quality and memory settings returned to default device, Level04, level 2 and simulation off at 4 GB. Three warnings for `rbxassetid://203785492` remain unexplained.
 - [The original audits](docs/PARITY_RESEARCH.md) verified 113 chart pairs, 725 script entries from 650 distinct files and all 87,606 note heads with zero source-row mismatches. [Wave 2](docs/PARITY_WAVE2.md) covers the five follow-up investigations, fixes and playback limits. The [original gameplay](docs/research/2026-12-17-wave2/05-original-gameplay.md) captures show Bullshit's CPU-only hiding. The sampled Yerman songs were locked.

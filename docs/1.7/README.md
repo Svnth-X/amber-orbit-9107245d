@@ -1,6 +1,6 @@
 # PFN 1.7.0
 
-The local candidate pairs loader 1.7.0 and the Studio player with converter 1.9.0. Open `build/parity-1.7.0/verified-studio/StageRehearsalCandidate.rbxlx` in Studio and press Play. Keep [the release checklist](../../TODO.md) with the build.
+The installed loader and the Studio player both use version 1.7.0 with converter 1.9.0 packs. Open `build/parity-1.7.0/verified-studio/StageRehearsalCandidate.rbxlx` in Studio and press Play. The [release checklist](../../TODO.md) tracks remaining work.
 
 ## Verification
 
@@ -12,7 +12,13 @@ Studio checked 2,913 sheets across 30 clip instances plus 95 Game Guardians intr
 
 The measured Studio session ranged from 3,159 MB before the full test to 6,153 MB at the Chromokopia sample and 4,171 MB after Stop. These samples include the whole session and caches. They cannot establish per-clip usage or peak memory. Over 89 samples during Shelixir, the largest observed difference between the song and clip clocks was 68 ms. Morado tracked its 0.9× rate at each sampled seek.
 
-The live client still has loader 1.6.0 and converter 1.8.10 packs. The offline tests use local fixtures for the loader. The Studio observations cover the rehearsal player. Actual client rendering, native sustain callbacks, actor availability and uninterrupted full-song playback remain unverified.
+## Live installation
+
+On 2026-12-17, the user installed loader 1.7.0 and all 14 converter 1.9.0 packs in Project: Afternight v1028 with Frost 3.8.0. All 26 preflight checks passed. The loader registered 97 songs and loaded 113 previews with zero failures. The session ended idle with no song played. Live rendering, native sustain callbacks, actor availability and full-song playback still need testing.
+
+The deployment added 1,555 files and replaced 1,087, copying 862,962,614 bytes. Another 802 files already matched. The [verification record](../../evidence/parity-1.7.0/verification.json) includes the deployment and installation receipt hashes. All 3,444 candidate files matched on disk. The routing index and all 93 map models matched too.
+
+The 14 installed folders contain 3,496 files because the update kept 52 older images. Nine packs use a sound-only first countdown beat (`steps.three = ""`). Their old `three.png` files have no countdown reference. Chromokopia now ends at `page_169.png`, leaving 43 older pages numbered 170 through 212. The converter omits these images from fresh builds.
 
 ## What to play
 
@@ -68,3 +74,21 @@ print(require(game:GetService("ReplicatedStorage").PFNRehearsalChecks)())
 ```
 
 The test selects charts, seeks to media and room changes, checks visible frames and ends each chart with Stop. The results count repeated pages when multiple playback cues use the same video. The sample points cover playback transitions. They do not measure a complete continuous performance of every song.
+
+## Check and update pack files
+
+After a build, compare the verified candidate with the folder containing the individual packs. This PowerShell example checks the installed 1.7.0 files without writing to the library. For a new build, set `$out` to its output directory.
+
+```powershell
+$out = "build/parity-1.7.0"
+$library = "$env:LOCALAPPDATA\Frost\data\Workspace\PFNCustomSongs"
+python -B tools/promote_packs.py --candidate $out --target $library
+```
+
+The [pack tool](../../tools/promote_packs.py) checks the build and test receipts, converter ownership records and references to charts, audio, countdowns and video sheets. It compares every candidate file by SHA-256. `added` counts missing files and `overwritten` counts files with different bytes. `liveOnlyRetained` lists extras separately when you add `--details`. A clean 1.7.0 comparison found 3,444 identical files, 52 retained files and zero bytes to copy.
+
+For a pack update, append `--apply` to the comparison command. The tool saves a plan and the files it will replace under `build/pack-promotions/packs-*/`. It copies only new or changed files, checks the result against both inventories and saves `receipt.json`. If a copy fails, it attempts to restore its own changes from the backup. Repeating a completed update creates no new backup.
+
+If you update the packs before the loader, as in the 1.7.0 deployment, use `--apply --packs-first`. This leaves the existing loader in place and records its hash in the pack receipt. Run the comparison again after the loader update to check both versions. A read-only comparison returns exit status 1 while pack changes or a loader mismatch remain.
+
+By default, `--apply` stops before copying if the loader hash differs. Both update modes check the routing index when the library includes `StageMaps` or a loader. If the loader changes during the copy, the tool rolls back its pack writes and preserves the new loader. In a standalone pack library with neither file, `loaderMatches` and `stageMapsIndexMatch` are `null`.

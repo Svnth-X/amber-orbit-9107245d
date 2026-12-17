@@ -2,9 +2,13 @@
 
 ## 1.7.0 release checklist
 
-The **1.7.0** checkpoint includes the local loader, converter, Studio player, tests and reports. Keep the installed 1.6.0 packs, the original `build/StageRehearsalFull.rbxlx`, authored maps and the 1.6.1 test copy intact. Record completed work here with its test or artifact.
+**Installed on 2026-12-17.** The latest [installation record](evidence/parity-1.7.0/verification.json) confirms loader 1.7.0 and converter 1.9.0 packs in Project: Afternight v1028. All 26 preflight checks passed. All 14 packs installed, 113 previews loaded with zero failures and `listSongs()` returned 97 songs. The session ended idle before playback.
 
-**Local candidate verified.** Loader and Studio player 1.7.0 use converter 1.9.0. All 351 offline tests and 4,689 Studio checks passed. Open `build/parity-1.7.0/verified-studio/StageRehearsalCandidate.rbxlx` to play. See the [release report](docs/1.7/README.md) and [verification record](evidence/parity-1.7.0/verification.json). Live 1.7.0 playback remains unverified. The user excluded the 32 cosmetic Yerman arrow skins.
+**Live 1.7.0 playback remains unverified.** The [release build](docs/1.7/README.md) passed 351 offline tests and 4,689 Studio checks. Open `build/parity-1.7.0/verified-studio/StageRehearsalCandidate.rbxlx` to play in Studio. Preserve the original `build/StageRehearsalFull.rbxlx`, authored maps and the 1.6.1 test copy. The user excluded the 32 cosmetic Yerman arrow skins.
+
+- [x] Confirm the installation against `build/live-deployment-1.7.0.json` and `build/restart-1.7.0-install-verification.json`. All 3,444 candidate files matched on disk. The backup contains the previous loader and all 1,087 overwritten files. The [handoff](HANDOFF.md) records the backup location.
+- [x] Add a [repeatable pack comparison and update](docs/1.7/README.md#check-and-update-pack-files). The read-only check found 52 retained files, zero missing files and zero changed files. Nine [promotion tests](tests/test_promote_packs.py) cover retained images, missing references, staged updates, hash checks, concurrent edits, rollback and repeat runs. All 360 tests passed after this change.
+- [ ] Check a complete live song, natural completion, Stop and replay on 1.7.0. Prioritize Nocturnal Protocol's nine- and ten-pickup endings and verify the next song starts cleanly.
 
 - [x] The complete loader initialized in standalone Luau with a local `Color3` substitute. Its status reported version `1.7.0`, phase `idle` and no installation.
 - [x] Route Chromokopia and both Mens Finale fire sequences to a background layer. The full-screen Mens interlude stays separate. The Studio run verified four background cues across three charts.
@@ -33,9 +37,9 @@ The **1.7.0** checkpoint includes the local loader, converter, Studio player, te
 
 ### Prior 1.6.x evidence and issue history
 
-The installed build runs loader 1.6.0 with converter 1.8.10 packs. The 1.6.1 / 1.8.11 candidate passed 260 offline tests and 2,791 Studio checks. [The playback report](docs/PARITY_WAVE2.md) lists the five temporary Frost runs and what each one covered. The 14 packs contain 97 songs and 113 charts. The installed map library has 89 lighting profiles and four Aire sprite-only entries. `docs/FIDELITY_AUDIT.md` and `docs/fidelity-audit.json` cover the earlier 1.5.10 inventory. [The research report](docs/PARITY_RESEARCH.md) links the original 15 audits.
+The previous installation paired loader 1.6.0 with converter 1.8.10 packs. The 1.6.1 / 1.8.11 candidate passed 260 offline tests and 2,791 Studio checks. [The playback report](docs/PARITY_WAVE2.md) lists the five temporary Frost runs and what each one covered. The 14 packs contain 97 songs and 113 charts. The installed map library has 89 lighting profiles and four Aire sprite-only entries. `docs/FIDELITY_AUDIT.md` and `docs/fidelity-audit.json` cover the earlier 1.5.10 inventory. [The research report](docs/PARITY_RESEARCH.md) links the original 15 audits.
 
-The user authorized adding the finished Studio maps. Loader 1.6.0 and the new maps are installed; the tested source is archived at `build/deployed-fnfmodtest_loader-1.6.0.luau`. Earlier 1.5.10 event-fidelity records still apply to their own snapshot. Preserve concurrent work and recheck working files before future deployment.
+Loader 1.6.0 introduced the finished Studio maps. Its archived source is `build/deployed-fnfmodtest_loader-1.6.0.luau`. Earlier 1.5.10 event-fidelity records still apply to their own snapshot.
 
 ## P0: Current compatibility work
 
@@ -43,7 +47,7 @@ The user authorized adding the finished Studio maps. Loader 1.6.0 and the new ma
 - [x] The initial 182-test checkpoint covered LIFE-01/02/03/08 (cleanup and run ownership), LIFE-04 (audio restoration) and CODE-02/03 (Firebrand kiln cues and alternating lights in both renderers).
 - [x] `tools/refresh_rehearsal.py` verified the source, charts, 93 maps and canonical place before creating `build/parity-wave2-1.6.1/verified-studio-wave2/StageRehearsalCandidate.rbxlx`. [The Studio run](evidence/parity-wave2/studio-playtest.json) passed all 2,791 checks, including 113 chart loads and Stops, 62 map changes and 12 ending and replay checks.
 - [x] [The temporary Frost test](evidence/parity-wave2/frost-playtest.json) started the Yuh candidate at 2× and four installed charts at 1×. Bullshit, Shelixir, Friedrice and Firebrand each stopped and returned to the selector. The session restored loader 1.6.0, removed temporary files and stopped the transfer server.
-- [ ] Verify the full Yuh intro and player-only reveal from 8.333 to 9.222 s. The partial copy lacked the intro manifest. Both events fired, but the observer missed the receptors. The installed storyboard contains all 37 pages.
+- [ ] Verify the full Yuh intro and player-only reveal from 8.333 to 9.222 s. The temporary 1.6.1 copy lacked the intro manifest. Both events fired, but the observer missed the receptors. The 1.7.0 storyboard has 110 pages.
 - [ ] Verify Firebrand's nine kiln switches from 12.700 to 92.410 s, Shelixir audio and lighting through 37.6 s, Friedrice through the end of the opening fade and Bullshit through both late visibility intervals. The four five-second Frost runs used 1.8.10 packs. Those manifests lack the new health programs.
 - [x] Source health programs, offline: every represented route exports an explicit health decision. Remove the generic 0.03 fallback, own native drain suppression/restoration, distinguish thresholds from clamps, retain head-only eligibility, add Frenemy global drain, Game Guardians Normal, Sebone Buck and J-crisis miss damage, and resolve the FNF Sans exemption from original XML. The 113-route in-memory export check passes; full candidate/playback evidence remains separate.
 - [x] `python -B -m unittest discover -s tests -q` passed **260 tests in 34.685 s**. The candidate keeps all 87,606 note heads and 235 audio entries. All 93 map hashes and the canonical place hash match the originals. The candidate updates 34 chart files and 42 metadata files, adds one shared icon and removes nothing.
@@ -114,6 +118,6 @@ The user authorized adding the finished Studio maps. Loader 1.6.0 and the new ma
 
 - [ ] Evaluate Dead Air's `MyCamZoom` and 77rings' `reddick` with source-specific fixtures before enabling either adapter.
 - [x] Wave 2 candidate packs were rebuilt under `build/parity-wave2-1.6.1/` and compared without promotion. Counts, hashes, the retained empty Yerman directory and unchanged map/place identities are recorded in `candidate-verification.json`. Original converted video pages/audio were reused only where source and committed conversion-recipe hashes matched.
-- [ ] Keep the candidate separate from the installed build pending deployment approval. Verify callback ownership, interrupted playback, natural completion, replay and cleanup after a failed attempt. Include a song without conditional cues after Nocturnal to check for leftover state.
+- [ ] Verify callback ownership, interrupted playback and cleanup after a failed attempt. Include a song without conditional cues after Nocturnal to check for leftover state.
 
 Use the original scripts as behavior references. All 725 inventoried source scripts have `imported=false`.

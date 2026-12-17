@@ -111,5 +111,63 @@
     "simulator": "Default device, automatic edit/play/saved graphics settings. Memory simulation remained off. The disabled memory tier displayed 4 GB before the switch and 28 GB after it.",
     "warning": "Studio logged three asset type mismatches for 203785492, an audio asset named Pop Close Sound. A fresh Baseplate with no PFN player reproduced the same three messages. The ID is absent from the authored place and both 1.7.0 place files. The caller is unknown."
   },
-  "liveClient": {"verified": false, "deployed": false, "installedLoader": "1.6.0", "installedPackConverter": "1.8.10"}
+  "packPromotionTest": {
+    "tool": "tools/promote_packs.py",
+    "tests": "tests/test_promote_packs.py",
+    "offlineSuitePassed": 360,
+    "offlineSuiteSeconds": 54.243,
+    "method": "Rebuilt a temporary library matching every pre-upgrade path and file hash in the backup plan. Compared added, replaced and retained path sets, then verified all backups and the resulting inventory against the installation.",
+    "packsFirst": {"previousLoaderPreserved": true, "defaultApplyBlockedMismatch": true},
+    "beforeInventorySha256": "19fce0d4145a28b98c44532b3c2b4e1efc635ba1b5da5d0cbfc3fae6fa282291",
+    "backupsVerified": 1087,
+    "matchesInstalledInventory": true,
+    "repeat": {"identical": 3444, "retained": 52, "bytesCopied": 0, "createdBackup": false}
+  },
+  "liveClient": {
+    "date": "2026-12-17",
+    "placeId": 13042495892,
+    "placeVersion": 1028,
+    "frostVersion": "3.8.0",
+    "deployed": true,
+    "installedLoader": "1.7.0",
+    "installedPackConverter": "1.9.0",
+    "previousLoader": "1.6.0",
+    "previousPackConverter": "1.8.10",
+    "installVerified": true,
+    "playbackVerified": false,
+    "scope": "The user's install receipt covers startup, preflight, preview loading and the final idle status. The session played no songs.",
+    "receiptsSha256": {
+      "build/live-deployment-1.7.0.json": "f21a06cdbd179e6a003c71a3bbc649a0c4efe324490b507b7cd8515afc0e6403",
+      "build/restart-1.7.0-install-verification.json": "c329aad0bf7cf757eb51d8a4b222ada6f6b590366f497dcec38808538dd093cd"
+    },
+    "backup": "%LOCALAPPDATA%/Temp/opencode/pre-1.7.0-dz22ilxf",
+    "backupPlanSha256": "0f93be644ea4367ae031c96f97657bed816c06fb32cbf7d58bc11ba94ec76ec4",
+    "previousLoaderSha256": "3cec66a3d3bc39c8f37f0c1eea8943cf9c219e77ed05d1dc6754ec192db6f3a0",
+    "loaderSha256": "104e78bcf02145c9746dbec86dcb835dac208e87f153202cf80e1055ec3e9512",
+    "stageMapsIndexMatch": true,
+    "mapModelsMatched": 93,
+    "packs": {
+      "before": 1941,
+      "candidateFilesVerified": 3444,
+      "filesAdded": 1555,
+      "filesOverwritten": 1087,
+      "identicalFiles": 802,
+      "bytesCopied": 862962614,
+      "liveOnlyRetained": 52,
+      "retainedBytes": 33460848,
+      "retainedCountdownImages": 9,
+      "retainedChromokopiaPages": {"first": 170, "last": 212, "count": 43},
+      "after": 3496,
+      "hashMethod": "tools.promote_packs.inventory_hash over relative pack paths and SHA-256 digests",
+      "candidateInventorySha256": "1237f1642f822cc548d63f20df897fd19ebcc3877e06f2ee02769eaa8adfd252",
+      "retainedInventorySha256": "97a06e32860ca3fd2f23647422e7a1d5ca713600efce3b5511cf556c708ea0b6",
+      "installedInventorySha256": "128f13c060494598c0f0f187a7bc57dd2a03bf78de07799ff75abd1c9b89ef5a"
+    },
+    "preflight": {"stage": "ready", "gatesPassed": 26},
+    "install": {
+      "categories": 14, "songs": 97, "listSongsCount": 97,
+      "previewsLoaded": 113, "previewFailures": 0,
+      "phase": "idle", "playing": false, "guardActive": false, "guardBlocked": 0
+    }
+  }
 }
