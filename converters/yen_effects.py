@@ -204,7 +204,7 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
     def tilt(time, frm, to, dur, decay=False):
         nonlocal cam_angle
         if dur is None or dur <= 0:
-            add(time, ["Set Property", "camGame.angle", round(to, 3)])
+            add(time, ["Set Property", "camGame.offset.rotation.z", round(to, 3)])
             cam_angle = to
             return
         steps = max(1, min(64, math.ceil(dur * 1000 / 125)))
@@ -214,8 +214,12 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 angle = frm * (1 - u) ** 4
             else:
                 angle = frm + (to - frm) * (1 - (1 - u) ** 4)  # quartOut
-            add(time + dur * 1000 * u, ["Set Property", "camGame.angle", round(angle, 3)])
+            add(time + dur * 1000 * u, ["Set Property", "camGame.offset.rotation.z", round(angle, 3)])
         cam_angle = to
+
+    if has(H_FRIEDRICE_LUA) and has(CHART_FRIEDRICE_BUCK):
+        add(0, ["Codename Camera Zoom", [False, round(0.2 / stage_zoom, 6),
+                                       "camGame", 0, "linear", "InOut", "direct", False], ""])
 
     for idx, ev in enumerate(events):
         if not isinstance(ev, dict):
@@ -330,7 +334,7 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
             val = _num(parts[0])
             if val is None or val <= 0:
                 continue
-            mode = parts[1].strip().lower() if len(parts) > 1 else ""
+            mode = parts[1] if len(parts) > 1 else ""
             target = val * stage_zoom if mode == "stage" else val
             if not v2.strip():
                 add(time, ["Set Camera Zoom", round(target / stage_zoom, 6), 0])
@@ -339,14 +343,17 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 dur = _num(tp[0])
                 if dur is None or dur < 0:
                     continue
+                ease_token = tp[1].strip() if len(tp) > 1 else "linear"
+                if len(tp) > 1 and ease_token.lower() != "linear" and not _EASE_RE.fullmatch(ease_token):
+                    continue
                 if dur == 0:
                     add(time, ["Set Camera Zoom", round(target / stage_zoom, 6), 0])
                 else:
-                    style, direction = _ease(tp[1] if len(tp) > 1 else "linear")
+                    style, direction = _ease(ease_token)
                     dur = int(dur) if float(dur).is_integer() else dur
                     add(time, ["Codename Camera Zoom",
                                [True, round(target / stage_zoom, 6), "camGame", dur,
-                                style, direction, "direct", False], ""])
+                                 "cube" if style == "cubic" else style, direction, "direct", False], ""])
             cur_zoom = target
             consumed.add(idx)
         elif name == "Set Camera Target" and has(H_SET_CAM_TARGET):
@@ -354,10 +361,31 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
             if not body:
                 cam(time, "")
             else:
-                head = body.split(",")[0].strip().lower()
+                parts = [part.strip() for part in body.split(",")]
+                head = parts[0].lower()
                 target = {"bf": "bf", "boyfriend": "bf", "0": "bf",
-                          "dad": "dad", "opponent": "dad", "1": "dad"}.get(head, "all")
-                cam(time, target)  # offsets / step tween have no native form
+                          "dad": "dad", "opponent": "dad", "1": "dad",
+                          "gf": "all", "girlfriend": "all", "2": "all"}.get(head)
+                offsets = [_num(value) for value in parts[1:]]
+                if target is None or len(offsets) > 2 or any(value is None for value in offsets):
+                    continue
+                control = {"time": round(time, 3), "name": "camera_target", "params": [target, ""],
+                           "position": dict(zip(("X", "Y"), offsets))}
+                if v2.strip():
+                    tween = [part.strip() for part in v2.split(",")]
+                    duration = _num(tween[0])
+                    ease = tween[1] if len(tween) > 1 else "linear"
+                    if duration is None or duration < 0 or len(tween) > 2 or (
+                            ease.lower() != "linear" and not _EASE_RE.fullmatch(ease)):
+                        continue
+                    style, direction = _ease(ease)
+                    control["pan"] = {"Target": {"dad": 0, "bf": 1, "all": 2}[target],
+                                      "Duration": duration,
+                                      "Easing": {"expo": "Exponential", "circ": "Circular"}.get(style, style.capitalize()),
+                                      "EasingDirection": direction}
+                    if duration == 0:
+                        control["pan"] = {"Target": control["pan"]["Target"], "Easing": "Instant"}
+                camera.append(control)
             consumed.add(idx)
         elif name == "camera angle bro" and has(H_CAMERA_ANGLE):
             angle, dur = _num(v1), _num(v2)
@@ -433,6 +461,13 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 consumed.add(idx)
             elif v1.strip() == "cameraSpeed" and val is not None and val > 0:
                 add(time, ["Set Property", "camGame.cameraSpeed", val])
+                consumed.add(idx)
+            elif val is not None and abs(val) <= 10000 and re.fullmatch(
+                    r"(opponent|boyfriend|girlfriend)CameraOffset\[[01]\]", v1.strip()):
+                match = re.fullmatch(r"(opponent|boyfriend|girlfriend)CameraOffset\[([01])\]", v1.strip())
+                camera.append({"time": round(time, 3), "name": "camera_offset", "params": [
+                    {"opponent": 0, "boyfriend": 1, "girlfriend": 2}[match[1]],
+                    "X" if match[2] == "0" else "Y", val]})
                 consumed.add(idx)
         # Everything else (standard Psych events, Toggle Trail, Flash Camera,
         # offsets, character/shader/animation work) is left for the caller.
@@ -529,9 +564,10 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
     if has(H_FRIEDRICE_HX) and has(CHART_FRIEDRICE_BUCK):
         add(S(52), ["Afternight Flash Underlay", 0.5, "#FFFFFF"])
     if has(H_FRIEDRICE_LUA) and has(CHART_FRIEDRICE_BUCK):
-        add(0, ["Afternight HUD Fade", False, 0])
-        add(S(1), ["Afternight Fade Underlay", 0, 1], ["Afternight Fade Underlay", 8, 0],
-            ["Afternight HUD Fade", True, 0])
+        # Native timestamp sorting can reverse equal-time fades and cancel the reveal.
+        add(0, ["Afternight HUD Fade", False, 0], ["Afternight Fade Underlay", 0, 1])
+        add(S(1), ["Afternight Fade Underlay", 8, 0],
+             ["Afternight HUD Fade", True, 0])
         for step, show in ((920, False), (922, True), (924, False), (926, True), (927, False)):
             add(S(step), ["Afternight HUD Fade", show, 0])
         add(S(952), ["Afternight HUD Fade", True, 1])

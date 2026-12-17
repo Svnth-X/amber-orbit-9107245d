@@ -63,7 +63,7 @@ local getobjectsFn: any = ex("getobjects")
 local globalRequire: any = require
 
 local M: any = {
-	VERSION = "1.3.2",
+	VERSION = "1.6.0",
 	playing = false,
 	lastReport = nil,
 	_basePath = DEFAULT_BASE_PATH,
@@ -116,6 +116,42 @@ local function atGameIdentity(fn: any): (boolean, any)
 		if not okRestore then
 			return false, "thread identity restore failed: " .. tostring(restoreErr)
 		end
+	end
+	return ok, res
+end
+
+-- game:GetObjects (LoadLocalAsset) requires RobloxScript capability, so a
+-- song started from the game UI (identity 2) cannot load a stage model on
+-- that thread. Temporarily switch to the executor identity for map loading.
+local ASSET_IDENTITY = 8
+if type(getthreadidentityFn) == "function" then
+	local okId, id = pcall(getthreadidentityFn)
+	if okId and type(id) == "number" and id >= 3 then
+		ASSET_IDENTITY = id
+	end
+end
+
+local function atAssetIdentity(fn: any): (boolean, any)
+	if type(setthreadidentityFn) ~= "function" then
+		return pcall(fn)
+	end
+	local before: any = nil
+	if type(getthreadidentityFn) == "function" then
+		local okGet, v = pcall(getthreadidentityFn)
+		if okGet and type(v) == "number" then
+			before = v
+		end
+	end
+	if before == ASSET_IDENTITY then
+		return pcall(fn)
+	end
+	local okSet = pcall(setthreadidentityFn, ASSET_IDENTITY)
+	if not okSet then
+		return pcall(fn)
+	end
+	local ok, res = pcall(fn)
+	if before ~= nil then
+		pcall(setthreadidentityFn, before)
 	end
 	return ok, res
 end
@@ -495,20 +531,60 @@ local function ensureDifficultyType(refs: any, name: string): (boolean, string)
 	return true, "added"
 end
 
+local NATIVE_COUNTDOWN = "Friday Night Funkin'"
+
+-- Countdown resolution: per-song override, then mod assets, then Afternight's
+-- native countdown. A song override with skip=true preserves source scripts
+-- that intentionally jump straight into the song.
+local function resolveCountdownChoice(song: any, manifest: any): (string, any)
+	local songCd = type(song) == "table" and rawget(song, "countdown") or nil
+	if type(songCd) == "table" then
+		if rawget(songCd, "skip") == true then
+			return "skip", songCd
+		end
+		if
+			type(rawget(songCd, "sounds")) == "table"
+			or rawget(songCd, "atlas") ~= nil
+			or type(rawget(songCd, "steps")) == "table"
+		then
+			return "custom", songCd
+		end
+	end
+	local modCd = type(manifest) == "table" and rawget(manifest, "countdown") or nil
+	if type(modCd) == "table" and (type(rawget(modCd, "sounds")) == "table" or rawget(modCd, "atlas") ~= nil) then
+		return "custom", modCd
+	end
+	return "native", nil
+end
+
+local function countdownRegistryFields(kind: string): (boolean, string?)
+	if kind == "skip" then
+		return true, nil
+	elseif kind == "custom" then
+		return false, "PFNCountdown"
+	end
+	return false, NATIVE_COUNTDOWN
+end
+
 local function buildRegistryEntry(refs: any, manifest: any): any
-	local hasCountdown = type(rawget(manifest, "countdown")) == "table"
 	local entry: any = {
 		Songs = {},
 		Metadata = {
-			SkipCountdown = not hasCountdown,
-			Countdown = hasCountdown and "PFNCountdown" or nil,
+			SkipCountdown = false,
+			Countdown = NATIVE_COUNTDOWN,
 		},
 		__pfnOwned = true,
 	}
+	local anyCustom = false
 	local songs = rawget(manifest, "songs")
 	for i, song in ipairs(songs) do
 		if type(song) == "table" then
 			local id = songIdOf(song, i)
+			local countdownKind = resolveCountdownChoice(song, manifest)
+			local skipCd, countdownName = countdownRegistryFields(countdownKind)
+			if countdownKind == "custom" then
+				anyCustom = true
+			end
 			-- Afternight's preview lookup uses the selector/display name
 			-- (title), while loadSong looks up the temporary Song folder
 			-- name (our id). Alias the same tables under id/title/sourceName
@@ -524,8 +600,8 @@ local function buildRegistryEntry(refs: any, manifest: any): any
 			addName(rawget(song, "sourceName"))
 
 			local songEntry: any = {
-				SkipCountdown = not hasCountdown,
-				Countdown = hasCountdown and "PFNCountdown" or nil,
+				SkipCountdown = skipCd,
+				Countdown = countdownName,
 			}
 			for _, name in ipairs(names) do
 				if rawget(entry.Songs, name) == nil then
@@ -539,8 +615,8 @@ local function buildRegistryEntry(refs: any, manifest: any): any
 					if type(d) == "table" then
 						local key = canonicalDiffName(refs, d)
 						local diffEntry: any = {
-							SkipCountdown = not hasCountdown,
-							Countdown = hasCountdown and "PFNCountdown" or nil,
+							SkipCountdown = skipCd,
+							Countdown = countdownName,
 						}
 						for _, name in ipairs(names) do
 							local diffKey = name .. "-" .. key
@@ -552,6 +628,10 @@ local function buildRegistryEntry(refs: any, manifest: any): any
 				end
 			end
 		end
+	end
+	if anyCustom then
+		entry.Metadata.SkipCountdown = false
+		entry.Metadata.Countdown = "PFNCountdown"
 	end
 	return entry
 end
@@ -585,6 +665,14 @@ local function siblingStageMapsPath(basePath: string): string
 		return parent .. "/StageMaps"
 	end
 	return "StageMaps"
+end
+
+local function siblingPilotPath(basePath: string): string
+	local parent = string.match(basePath, "^(.*)/[^/]+$")
+	if parent ~= nil and parent ~= "" then
+		return parent .. "/pilot"
+	end
+	return "pilot"
 end
 
 local function loadStageIndex(stageMapsPath: string): any
@@ -709,12 +797,12 @@ local function resolveStageScene(diffEntry: any): any
 	local prerollMax = 0
 	local rawCues = rawget(scene, "cues")
 	if type(rawCues) == "table" then
-		for _, cue in ipairs(rawCues) do
+		for cueIndex, cue in ipairs(rawCues) do
 			if type(cue) == "table" then
 				local kind = rawget(cue, "kind")
 				local t0 = tonumber(rawget(cue, "time"))
 				local t1 = tonumber(rawget(cue, "end"))
-				if (kind == "image" or kind == "video") and t0 ~= nil and t1 ~= nil and t1 > t0 and isSafeRel(rawget(cue, "path")) then
+				if (kind == "image" or kind == "video" or kind == "sound") and t0 ~= nil and t1 ~= nil and t1 > t0 and isSafeRel(rawget(cue, "path")) then
 					local preRoll = rawget(cue, "preRoll") == true
 					local rect: any = nil
 					local rawRect = rawget(cue, "rect")
@@ -724,20 +812,36 @@ local function resolveStageScene(diffEntry: any): any
 							rect = { r1, r2, r3, r4 }
 						end
 					end
+					local sheet: any = nil
+					local rawSheet = rawget(cue, "sheet")
+					if kind == "image" and type(rawSheet) == "table" then
+						local w, h, cols, count = tonumber(rawSheet[1]), tonumber(rawSheet[2]), tonumber(rawSheet[3]), tonumber(rawSheet[4])
+						if w and h and cols and count and w >= 1 and h >= 1 and cols >= 1 and count >= 1
+							and w <= 4096 and h <= 4096 and count <= 4096 then
+							sheet = {math.floor(w), math.floor(h), math.floor(cols), math.floor(count)}
+						end
+					end
 					table.insert(cues, {
+						order = cueIndex,
 						t0 = t0,
 						t1 = t1,
 						kind = kind,
 						path = rawget(cue, "path"),
+						cutscene = rawget(cue, "cutscene"),
 						preRoll = preRoll,
 						titleCard = rawget(cue, "titleCard") == true,
 						loop = rawget(cue, "loop") == true,
-						rate = tonumber(rawget(cue, "rate")) or 1,
-						rect = rect,
-						stretch = rawget(cue, "stretch") == true,
-						opacity = tonumber(rawget(cue, "opacity")) or 1,
+						sheet = sheet,
+						fps = math.clamp(tonumber(rawget(cue, "fps")) or 24, 0.01, 240),
+						frame = tonumber(rawget(cue, "frame")),
+						opacity = math.clamp(tonumber(rawget(cue, "opacity")) or 1, 0, 1),
 						fadeIn = tonumber(rawget(cue, "fadeIn")),
 						fadeOut = tonumber(rawget(cue, "fadeOut")),
+						stretch = rawget(cue, "stretch") == true,
+						rate = tonumber(rawget(cue, "rate")) or 1,
+						muted = rawget(cue, "muted") == true,
+						volume = tonumber(rawget(cue, "volume")),
+						rect = rect,
 						ending = rawget(cue, "ending"),
 					})
 					if preRoll then
@@ -748,9 +852,184 @@ local function resolveStageScene(diffEntry: any): any
 		end
 	end
 	table.sort(cues, function(a: any, b: any)
-		return a.t0 < b.t0
+		return if a.t0 == b.t0 then a.order < b.order else a.t0 < b.t0
 	end)
-	return { cues = cues, prerollMax = prerollMax }
+	local preRollCue: any = nil
+	for _, cue in ipairs(cues) do
+		if cue.preRoll and cue.kind == "video" and type(cue.cutscene) == "string" and isSafeRel(cue.cutscene) then
+			preRollCue = cue
+			break
+		end
+	end
+	return { cues = cues, prerollMax = prerollMax, preRollCue = preRollCue }
+end
+
+local function pilotSongMatch(manifest: any, song: any, diffEntry: any): boolean
+	local flag: any = nil
+	if diffEntry ~= nil then
+		flag = rawget(diffEntry, "pilot")
+	end
+	if flag == false then
+		return false
+	end
+	if flag == true or type(flag) == "table" then
+		return true
+	end
+	local packId = string.lower(tostring(rawget(manifest, "id") or ""))
+	local songId = string.lower(tostring(rawget(song, "id") or ""))
+	return packId == "gameoverse" and songId == "game-guardians"
+end
+
+local function normalizePilotCutscene(raw: any): (any, string?)
+	if type(raw) ~= "table" then
+		return nil, "pilot cutscene manifest is not an object"
+	end
+	if rawget(raw, "version") ~= 1 then
+		return nil, "pilot cutscene version must be 1"
+	end
+	local fps = tonumber(rawget(raw, "fps"))
+	local durationMs = tonumber(rawget(raw, "durationMs"))
+	local frameCount = tonumber(rawget(raw, "frameCount"))
+	local cols = tonumber(rawget(raw, "cols"))
+	local rows = tonumber(rawget(raw, "rows"))
+	if
+		fps == nil
+		or fps <= 0
+		or durationMs == nil
+		or durationMs <= 0
+		or frameCount == nil
+		or frameCount <= 0
+		or cols == nil
+		or cols <= 0
+		or rows == nil
+		or rows <= 0
+	then
+		return nil, "pilot cutscene timing invalid"
+	end
+	local frameSize = rawget(raw, "frameSize")
+	if type(frameSize) ~= "table" then
+		return nil, "pilot cutscene frame size missing"
+	end
+	local fw = tonumber(frameSize[1])
+	local fh = tonumber(frameSize[2])
+	if fw == nil or fh == nil or fw <= 0 or fh <= 0 then
+		return nil, "pilot cutscene frame size invalid"
+	end
+	local rawPages = rawget(raw, "pages")
+	if type(rawPages) ~= "table" then
+		return nil, "pilot cutscene pages missing"
+	end
+	local expectedPages = math.ceil(frameCount / (cols * rows))
+	if #rawPages ~= expectedPages then
+		return nil, string.format("pilot cutscene page count %d != %d", #rawPages, expectedPages)
+	end
+	local pages: any = {}
+	for _, page in ipairs(rawPages) do
+		if not isSafeRel(page) then
+			return nil, "pilot cutscene page path invalid"
+		end
+		table.insert(pages, page)
+	end
+	local audio = rawget(raw, "audio")
+	if not isSafeRel(audio) then
+		return nil, "pilot cutscene audio path invalid"
+	end
+	return {
+		fps = fps,
+		durationMs = durationMs,
+		frameCount = frameCount,
+		cols = cols,
+		rows = rows,
+		frameSize = { fw, fh },
+		pages = pages,
+		pagesTotal = #pages,
+		audio = audio,
+	}, nil
+end
+
+-- Game Guardians keeps its 3D StageMaps room map (GuardianStage ->
+-- GuardianRed). The pilot folder only supplies the pre-song cutscene pages
+-- and dialogue audio, which play before the engine Start listener.
+local function resolvePilotForPlay(manifest: any, song: any, diffEntry: any, basePath: string): any
+	if not pilotSongMatch(manifest, song, diffEntry) then
+		return nil
+	end
+	local rootPath = siblingPilotPath(basePath)
+	local report: any = { active = false, manifestOk = false, rootPath = rootPath }
+	local info: any = { rootPath = rootPath, report = report, valid = false }
+	local cutscenePath = joinPath(rootPath, "cutscene/cutscene.json")
+	local okCutRead, cutText = readWorkspaceText(cutscenePath)
+	if not okCutRead then
+		report.err = "pilot cutscene manifest read failed (" .. cutscenePath .. "): " .. tostring(cutText)
+		return info
+	end
+	local okCutDecode, cutDecoded = decodeJson(cutText)
+	if not okCutDecode then
+		report.err = "pilot cutscene manifest JSON decode failed: " .. tostring(cutDecoded)
+		return info
+	end
+	local cutscene, cutErr = normalizePilotCutscene(cutDecoded)
+	if cutscene == nil then
+		report.err = tostring(cutErr)
+		return info
+	end
+	info.cutscene = cutscene
+	info.valid = true
+	report.manifestOk = true
+	report.pagesTotal = cutscene.pagesTotal
+	report.fps = cutscene.fps
+	report.durationMs = cutscene.durationMs
+	report.frameCount = cutscene.frameCount
+	report.preloadedPages = 0
+	report.introActive = false
+	report.introSkipped = false
+	report.introEnded = false
+	return info
+end
+
+-- Converted MP4 cues in the pack run as a pre-song cutscene before the engine
+-- Start listener, using the same page/audio player as the Game Guardians pilot.
+local function resolvePreRollCutscene(stageInfo: any, basePath: string): any
+	local cue = type(stageInfo) == "table" and stageInfo.preRollCue or nil
+	local cutsceneRel = type(cue) == "table" and cue.cutscene or nil
+	if not isSafeRel(cutsceneRel) then
+		return nil
+	end
+	local report: any = {
+		active = false,
+		manifestOk = false,
+		rootPath = basePath,
+		cutsceneManifest = cutsceneRel,
+	}
+	local info: any = { rootPath = basePath, report = report, valid = false, preRollCue = cue }
+	local cutscenePath = joinPath(basePath, cutsceneRel)
+	local okCutRead, cutText = readWorkspaceText(cutscenePath)
+	if not okCutRead then
+		report.err = "pre-roll cutscene manifest read failed (" .. cutscenePath .. "): " .. tostring(cutText)
+		return info
+	end
+	local okCutDecode, cutDecoded = decodeJson(cutText)
+	if not okCutDecode then
+		report.err = "pre-roll cutscene manifest JSON decode failed: " .. tostring(cutDecoded)
+		return info
+	end
+	local cutscene, cutErr = normalizePilotCutscene(cutDecoded)
+	if cutscene == nil then
+		report.err = tostring(cutErr)
+		return info
+	end
+	info.cutscene = cutscene
+	info.valid = true
+	report.manifestOk = true
+	report.pagesTotal = cutscene.pagesTotal
+	report.fps = cutscene.fps
+	report.durationMs = cutscene.durationMs
+	report.frameCount = cutscene.frameCount
+	report.preloadedPages = 0
+	report.introActive = false
+	report.introSkipped = false
+	report.introEnded = false
+	return info
 end
 
 local function resolveStageForPlay(modRecord: any, manifest: any, song: any, diffEntry: any): any
@@ -764,6 +1043,8 @@ local function resolveStageForPlay(modRecord: any, manifest: any, song: any, dif
 		mapErr = mapErr,
 		cues = scene ~= nil and scene.cues or {},
 		prerollMax = scene ~= nil and scene.prerollMax or 0,
+		preRollCue = scene ~= nil and scene.preRollCue or nil,
+		callbacks = type(rawget(diffEntry, "scene")) == "table" and rawget(diffEntry.scene, "callbacks") or nil,
 		hasScene = scene ~= nil,
 	}
 end
@@ -780,32 +1061,35 @@ local function tryLoadObjects(fn: any, arg: any): any
 end
 
 local function loadStageTemplate(mapName: string, stageMapsPath: string): any
-	local cached = stageTemplateCache[mapName]
+	local path = joinPath(stageMapsPath, mapName .. ".rbxmx")
+	local cached = stageTemplateCache[path]
 	if cached ~= nil then
 		return cached
 	end
-	local path = joinPath(stageMapsPath, mapName .. ".rbxmx")
 	local okRead, text = readWorkspaceText(path)
-	if not okRead or #text > 250000 or string.sub(text, 1, 7) ~= "<roblox" then
+	if not okRead or #text > 8000000 or string.sub(text, 1, 7) ~= "<roblox" then
 		return nil
 	end
 	if type(getcustomassetFn) ~= "function" then
 		return nil
 	end
-	local okUri, uri = pcall(getcustomassetFn, path)
-	if not okUri or type(uri) ~= "string" or uri == "" then
-		return nil
-	end
-	local model = tryLoadObjects(function(u: any)
-		return game:GetObjects(u)
-	end, uri)
-	if model == nil then
-		model = tryLoadObjects(getobjectsFn, uri)
-	end
-	if model == nil then
-		model = tryLoadObjects(getobjectsFn, path)
-	end
-	if model == nil or not model:IsA("Model") then
+	local okAsset, model = atAssetIdentity(function()
+		local okUri, uri = pcall(getcustomassetFn, path)
+		if not okUri or type(uri) ~= "string" or uri == "" then
+			return nil
+		end
+		local loaded = tryLoadObjects(function(u: any)
+			return game:GetObjects(u)
+		end, uri)
+		if loaded == nil then
+			loaded = tryLoadObjects(getobjectsFn, uri)
+		end
+		if loaded == nil then
+			loaded = tryLoadObjects(getobjectsFn, path)
+		end
+		return loaded
+	end)
+	if not okAsset or model == nil or not model:IsA("Model") then
 		if model ~= nil then
 			pcall(function()
 				model:Destroy()
@@ -835,9 +1119,10 @@ local function loadStageTemplate(mapName: string, stageMapsPath: string): any
 		count += 1
 	end
 	if count >= 12 then
+		for _, template in pairs(stageTemplateCache) do template:Destroy() end
 		table.clear(stageTemplateCache)
 	end
-	stageTemplateCache[mapName] = model
+	stageTemplateCache[path] = model
 	return model
 end
 
@@ -856,6 +1141,90 @@ end
 local function loadSongIcon(basePath: string, song: any, diffEntry: any, fallback: any): any
 	local content = loadLocalContent(basePath, songIconRel(song, diffEntry))
 	return content or fallback
+end
+
+local function preloadPlayIcons(ctx: any, song: any, diffEntry: any): number
+	local rels: { string } = {}
+	local seen: any = {}
+	local function add(rel: any)
+		if type(rel) == "string" and rel ~= "" and not seen[rel] then
+			seen[rel] = true
+			table.insert(rels, rel)
+		end
+	end
+	add(songIconRel(song, diffEntry))
+	add(type(song) == "table" and rawget(song, "iconPath") or nil)
+	add(type(diffEntry) == "table" and rawget(diffEntry, "iconPath") or nil)
+	local swaps = type(diffEntry) == "table" and rawget(diffEntry, "swapIcons") or nil
+	if type(swaps) == "table" then
+		for _, entry in ipairs(swaps) do
+			if type(entry) == "table" then
+				add(rawget(entry, "iconPath"))
+			end
+		end
+	end
+	local localPlayer = game:GetService("Players").LocalPlayer
+	local playerGui = localPlayer ~= nil and localPlayer:FindFirstChild("PlayerGui") or nil
+	if #rels == 0 or playerGui == nil then
+		ctx.rep.iconPreload = { total = #rels, loaded = 0 }
+		return 0
+	end
+	local old = playerGui:FindFirstChild("__PFNIconPreload")
+	if old ~= nil then
+		old:Destroy()
+	end
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "__PFNIconPreload"
+	gui.ResetOnSpawn = false
+	gui.DisplayOrder = -10
+	gui.Parent = playerGui
+	local frame = Instance.new("Frame")
+	frame.BackgroundTransparency = 1
+	frame.BorderSizePixel = 0
+	frame.Size = UDim2.fromOffset(3, 3)
+	frame.Position = UDim2.fromScale(0.5, 0.5)
+	frame.Parent = gui
+	local samples: { any } = {}
+	for _, rel in ipairs(rels) do
+		local content = loadLocalContent(ctx.basePath, rel)
+		if content ~= nil then
+			local image = Instance.new("ImageLabel")
+			image.BackgroundTransparency = 1
+			image.ImageContent = content
+			image.ImageTransparency = 0.98
+			image.Size = UDim2.fromOffset(3, 3)
+			image.Parent = frame
+			table.insert(samples, image)
+		end
+	end
+	local contentProvider = game:GetService("ContentProvider")
+	if contentProvider ~= nil and #samples > 0 then
+		pcall(function()
+			contentProvider:PreloadAsync(samples)
+		end)
+	end
+	local deadline = os.clock() + 3
+	repeat
+		local missing = 0
+		for _, image in ipairs(samples) do
+			if image.Parent ~= nil and not image.IsLoaded then
+				missing += 1
+			end
+		end
+		if missing == 0 or not ctx.alive or os.clock() >= deadline then
+			break
+		end
+		task.wait(0.03)
+	until false
+	local loaded = 0
+	for _, image in ipairs(samples) do
+		if image.IsLoaded then
+			loaded += 1
+		end
+	end
+	gui:Destroy()
+	ctx.rep.iconPreload = { total = #rels, ready = #samples, loaded = loaded }
+	return loaded
 end
 
 local function opponentIconMeta(basePath: string, song: any, diffEntry: any, botSide: string): any
@@ -1052,7 +1421,7 @@ local function soloPlaying(ctx: any): boolean
 	local globals = ctx.refs.globals
 	local state = ctx.refs.state or globals
 	return ctx.alive
-		and ctx.phase == "playing"
+		and (ctx.phase == "playing" or ctx.avatarPreparing == true)
 		and state.inSong == true
 		and globals.inSong ~= false
 		and globals.getStage() == ctx.soloStage
@@ -1060,7 +1429,8 @@ end
 
 local function charactersHidden(ctx: any): boolean
 	local settings = ctx.refs.globals.Settings
-	return (settings ~= nil and settings.HideCharacters == true)
+	return ctx.spriteOnly == true
+		or (settings ~= nil and settings.HideCharacters == true)
 		or (ctx.dataTable ~= nil and ctx.dataTable.HideCharacters == true)
 end
 
@@ -1337,6 +1707,85 @@ local function presentSolo(ctx: any)
 	end
 	ctx.refreshSolo = refresh
 	refresh()
+end
+
+local function waitForSoloAvatars(ctx: any, timeoutSec: number): any
+	local started = os.clock()
+	local lastRefresh = -1
+	local pending = 0
+	local statuses: { string } = {}
+	repeat
+		if ctx.refreshSolo ~= nil and (lastRefresh < 0 or os.clock() - lastRefresh >= 0.05) then
+			local ok, err = pcall(ctx.refreshSolo)
+			if not ok then
+				ctx.rep.presentationError = tostring(err)
+				break
+			end
+			lastRefresh = os.clock()
+		end
+		pending = 0
+		table.clear(statuses)
+		for role, result in pairs(ctx.rep.avatars or {}) do
+			if type(result) == "table" then
+				local status = tostring(result.status or "loading")
+				table.insert(statuses, tostring(role) .. "=" .. status)
+				if
+					status == "loading"
+					or status == "fetching"
+					or status == "applying"
+					or status == "waiting-for-rig"
+					or (role == "opponent" and status == "missing")
+				then
+					pending += 1
+				end
+			end
+		end
+		if pending == 0 or not ctx.alive or ctx.phase == "cleaning" or os.clock() - started >= timeoutSec then
+			break
+		end
+		task.wait(0.05)
+	until false
+	table.sort(statuses)
+	local assets: { any } = {}
+	local rigs: { any } = {}
+	local function addRig(rig: any)
+		if rig == nil or rigs[rig] then
+			return
+		end
+		rigs[rig] = true
+		for _, asset in ipairs(rig:GetDescendants()) do
+			table.insert(assets, asset)
+		end
+	end
+	if not charactersHidden(ctx) then
+		for _, job in pairs(ctx.soloRigs or {}) do
+			addRig(job.rig)
+		end
+		local actor = ctx.refs.globals.currentCharacter
+		if actor ~= nil then
+			addRig(actor:GetActiveCharacter())
+		end
+	end
+	local failed = 0
+	local okPreload, preloadError = true, nil
+	if #assets > 0 then
+		okPreload, preloadError = pcall(function()
+			game:GetService("ContentProvider"):PreloadAsync(assets, function(_, status)
+				if status ~= Enum.AssetFetchStatus.Success then
+					failed += 1
+				end
+			end)
+		end)
+	end
+	return {
+		waitedMs = math.floor((os.clock() - started) * 1000),
+		pending = pending,
+		statuses = statuses,
+		assets = #assets,
+		failed = failed,
+		preloaded = okPreload,
+		error = if okPreload then nil else tostring(preloadError),
+	}
 end
 
 -- ---------------------------------------------------------------------------
@@ -1801,23 +2250,34 @@ end
 local function nowMs(ctx: any): number
 	local refs = ctx.refs
 	local conductor = rawget(refs.modules, "Conductor")
-	if type(conductor) == "table" then
-		local v = rawget(conductor, "SongPosition")
-		if type(v) == "number" then
-			return v
-		end
-	end
 	local sp = rawget(refs.globals, "songPlayer")
 	if type(sp) == "table" then
 		local v = rawget(sp, "timePosition")
-		if type(v) == "number" then
+		if type(v) == "number" and v == v and math.abs(v) < math.huge then
+			if rawget(sp, "paused") == false or v > 0 then ctx.clockStarted = true end
+			if ctx.clockStarted then
+				local offset = type(conductor) == "table" and rawget(conductor, "Offset") or 0
+				if type(offset) ~= "number" or offset ~= offset or math.abs(offset) == math.huge then offset = 0 end
+				return (v + offset) * 1000
+			end
+		end
+	end
+	if type(conductor) == "table" then
+		local v = rawget(conductor, "SongPosition")
+		if type(v) == "number" and v == v and math.abs(v) < math.huge then
+			return v
+		end
+	end
+	if type(sp) == "table" then
+		local v = rawget(sp, "timePosition")
+		if type(v) == "number" and v == v and math.abs(v) < math.huge then
 			return v * 1000
 		end
 	end
 	local gte = rawget(refs.globals, "getTimeElapsed")
 	if type(gte) == "function" then
 		local ok, v = pcall(gte)
-		if ok and type(v) == "number" then
+		if ok and type(v) == "number" and v == v and math.abs(v) < math.huge then
 			return v * 1000
 		end
 	end
@@ -1836,8 +2296,187 @@ local function triggerImportedEvent(ctx: any, mappedName: string, params: any): 
 	if type(trigger) ~= "function" then
 		return false
 	end
-	local ok = pcall(trigger, mappedName, params)
+	local ok = atGameIdentity(function()
+		if string.sub(mappedName, 1, 9) == "Codename " then
+			return trigger(mappedName, params)
+		end
+		return trigger(mappedName, params[1], params[2])
+	end)
 	return ok
+end
+
+local STAGE_GLOW_COLORS = {
+	Color3.fromRGB(49, 162, 253), Color3.fromRGB(49, 253, 140), Color3.fromRGB(247, 148, 247),
+	Color3.fromRGB(249, 109, 99), Color3.fromRGB(251, 166, 51),
+}
+
+local function clearStageGlowObjects(ctx: any)
+	if ctx.stageGlowTween ~= nil then ctx.stageGlowTween:Cancel() end
+	if ctx.stageGlowBackgroundTween ~= nil then ctx.stageGlowBackgroundTween:Cancel() end
+	if ctx.stageGlowEffect ~= nil then ctx.stageGlowEffect:Destroy() end
+	for _, highlight in ipairs(ctx.stageGlowHighlights or {}) do highlight:Destroy() end
+	for _, saved in ipairs(ctx.stageGlowSavedHighlights or {}) do
+		if saved.obj.Parent ~= nil then saved.obj.Enabled = saved.enabled end
+	end
+	ctx.stageGlowEffect, ctx.stageGlowTween, ctx.stageGlowBackgroundTween = nil, nil, nil
+	ctx.stageGlowHighlights, ctx.stageGlowSavedHighlights, ctx.stageGlowBackground = nil, nil, nil
+end
+
+local function applyStageGlow(ctx: any, value: any)
+	local id = tonumber(value) or 0
+	local enabled = id > 0 and id < math.huge
+	local report = ctx.rep.stageGlow
+	report.events += 1
+	report.active = enabled
+	local wasActive = ctx.stageGlowActive == true
+	ctx.stageGlowToken = (ctx.stageGlowToken or 0) + 1
+	if ctx.stageGlowTween ~= nil then
+		ctx.stageGlowTween:Cancel()
+		ctx.stageGlowTween = nil
+	end
+	if ctx.stageGlowBackgroundTween ~= nil and not (enabled and wasActive) then
+		ctx.stageGlowBackgroundTween:Cancel()
+		ctx.stageGlowBackgroundTween = nil
+	end
+	local effect = ctx.stageGlowEffect
+	ctx.stageGlowActive = enabled
+	if effect == nil and enabled then
+		effect = Instance.new("ColorCorrectionEffect")
+		effect.Name = "PFNStageGlow"
+		effect.Enabled = true
+		effect.Parent = game:GetService("Lighting")
+		ctx.stageGlowEffect = effect
+		ctx.stageGlowHighlights, ctx.stageGlowSavedHighlights = {}, {}
+		local background = Instance.new("Highlight")
+		table.insert(ctx.stageGlowHighlights, background)
+		background.Name = "PFNStageGlowBackground"
+		background.FillColor, background.OutlineColor = Color3.new(0, 0, 0), Color3.new(0, 0, 0)
+		background.FillTransparency, background.OutlineTransparency = 1, 0
+		background.DepthMode = Enum.HighlightDepthMode.Occluded
+		background.Adornee = ctx.stageModel or ctx.soloStage
+		background.Parent = ctx.stageFolder or ctx.soloStage
+		ctx.stageGlowBackground = background
+		local getCharacters = rawget(ctx.refs.globals, "getCharacters")
+		local characters = if type(getCharacters) == "function" then getCharacters() else {}
+		for _, side in pairs(characters) do
+			for _, actor in pairs(side) do
+				local char = actor.char
+				for _, existing in ipairs(char:GetDescendants()) do
+					if existing:IsA("Highlight") then
+						table.insert(ctx.stageGlowSavedHighlights, {obj = existing, enabled = existing.Enabled})
+						existing.Enabled = false
+					end
+				end
+				local highlight = Instance.new("Highlight")
+				table.insert(ctx.stageGlowHighlights, highlight)
+				highlight.Name = "PFNStageGlowAvatar"
+				highlight.FillColor, highlight.OutlineColor = Color3.new(0, 0, 0), Color3.new(0, 0, 0)
+				highlight.FillTransparency, highlight.OutlineTransparency = 1, 0.999
+				highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				highlight.Parent = char
+			end
+		end
+		report.highlights = #ctx.stageGlowHighlights
+	end
+	if effect == nil then return end
+	local color = if enabled then STAGE_GLOW_COLORS[id] or STAGE_GLOW_COLORS[math.random(1, #STAGE_GLOW_COLORS)]
+		else Color3.new(1, 1, 1)
+	report.color = {color.R, color.G, color.B}
+	if enabled and wasActive then
+		effect.TintColor = color
+		return
+	end
+	local duration = 1 / ctx.rate
+	ctx.stageGlowTween = game:GetService("TweenService"):Create(effect, TweenInfo.new(duration), {TintColor = color})
+	ctx.stageGlowTween:Play()
+	ctx.stageGlowBackgroundTween = game:GetService("TweenService"):Create(ctx.stageGlowBackground,
+		TweenInfo.new(duration), {FillTransparency = if enabled then 0 else 1})
+	ctx.stageGlowBackgroundTween:Play()
+	if not enabled then
+		local token = ctx.stageGlowToken
+		task.delay(duration, function()
+			if ctx.stageGlowToken == token and ctx.stageGlowEffect == effect then
+				clearStageGlowObjects(ctx)
+			end
+		end)
+	end
+end
+
+local function installStageGlow(ctx: any): boolean
+	local manager = rawget(ctx.refs.globals, "EventManager")
+	local cases = type(manager) == "table" and rawget(manager, "eventCases") or nil
+	if type(cases) ~= "table" or type(rawget(cases, "Blammed Lights")) ~= "function" then return false end
+	ctx.stageGlowCases = cases
+	ctx.stageGlowPrevious = rawget(cases, "Blammed Lights")
+	ctx.rep.stageGlow = {installed = true, active = false, events = 0}
+	ctx.stageGlowWrapper = function(value: any)
+		if ctx.alive and activeCtx == ctx then applyStageGlow(ctx, value) end
+	end
+	-- The native handler retains its active flag after destroying its effect on clearUp.
+	rawset(cases, "Blammed Lights", ctx.stageGlowWrapper)
+	return true
+end
+
+local function restoreStageGlow(ctx: any)
+	if ctx.stageGlowCases ~= nil and rawget(ctx.stageGlowCases, "Blammed Lights") == ctx.stageGlowWrapper then
+		rawset(ctx.stageGlowCases, "Blammed Lights", ctx.stageGlowPrevious)
+	end
+	ctx.stageGlowCases, ctx.stageGlowWrapper, ctx.stageGlowPrevious = nil, nil, nil
+	ctx.stageGlowToken = (ctx.stageGlowToken or 0) + 1
+	clearStageGlowObjects(ctx)
+	ctx.stageGlowActive = false
+	if ctx.rep.stageGlow ~= nil then ctx.rep.stageGlow.active = false end
+end
+
+local function installCameraZoomCompletion(ctx: any): boolean
+	local globals = ctx.refs.globals
+	local manager = rawget(globals, "EventManager")
+	local cases = type(manager) == "table" and rawget(manager, "eventCases") or nil
+	local previous = type(cases) == "table" and rawget(cases, "Codename Camera Zoom") or nil
+	if type(previous) ~= "function" then return false end
+	ctx.zoomCompletionCases, ctx.zoomCompletionPrevious = cases, previous
+	ctx.zoomCompletionTokens, ctx.zoomCompletionConnections = {}, {}
+	ctx.zoomCompletionWrapper = function(list: any, ...: any)
+		local cameraName = type(list) == "table" and (if list[3] == "camHUD" then "camHUD" else "camGame") or nil
+		if cameraName == nil then return previous(list, ...) end
+		local token = (ctx.zoomCompletionTokens[cameraName] or 0) + 1
+		ctx.zoomCompletionTokens[cameraName] = token
+		local final = tonumber(list[9])
+		if final == nil or final ~= final or final <= 0 or final == math.huge or list[1] ~= true then
+			return previous(list, ...)
+		end
+		local camera = globals.getCamera(cameraName)
+		local originalTween = globals.tweenProperty
+		local wrappedTween = function(property: any, target: any, duration: any, easing: any, completed: any)
+			local tween = originalTween(property, target, duration, easing, completed)
+			if property == cameraName .. ".defaultZoom" and tween ~= nil then
+				local connection = tween.Completed:Connect(function()
+					if ctx.alive and activeCtx == ctx and ctx.zoomCompletionTokens ~= nil
+						and ctx.zoomCompletionTokens[cameraName] == token
+						and globals.getCamera(cameraName) == camera then camera.defaultZoom = final end
+				end)
+				table.insert(ctx.zoomCompletionConnections, connection)
+			end
+			return tween
+		end
+		-- The source resets default zoom after the final tween write, not at a scheduled timestamp.
+		globals.tweenProperty = wrappedTween
+		local ok, result = pcall(previous, list, ...)
+		if globals.tweenProperty == wrappedTween then globals.tweenProperty = originalTween end
+		if not ok then error(result) end
+		return result
+	end
+	rawset(cases, "Codename Camera Zoom", ctx.zoomCompletionWrapper)
+	return true
+end
+
+local function restoreCameraZoomCompletion(ctx: any)
+	if ctx.zoomCompletionCases ~= nil and rawget(ctx.zoomCompletionCases, "Codename Camera Zoom") == ctx.zoomCompletionWrapper then
+		rawset(ctx.zoomCompletionCases, "Codename Camera Zoom", ctx.zoomCompletionPrevious)
+	end
+	for _, connection in ipairs(ctx.zoomCompletionConnections or {}) do connection:Disconnect() end
+	ctx.zoomCompletionCases, ctx.zoomCompletionPrevious, ctx.zoomCompletionWrapper = nil, nil, nil
+	ctx.zoomCompletionConnections, ctx.zoomCompletionTokens = nil, nil
 end
 
 local function getEventOverlay(ctx: any): any
@@ -1851,10 +2490,323 @@ local function getEventOverlay(ctx: any): any
 	local gui = Instance.new("ScreenGui")
 	gui.Name = "PFNEvents"
 	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
 	gui.DisplayOrder = 90
 	gui.Parent = localPlayer.PlayerGui
 	ctx.overlayGui = gui
 	return gui
+end
+
+local function bindCanvas(ctx: any, root: any)
+	local scale = root:FindFirstChildOfClass("UIScale") or Instance.new("UIScale")
+	scale.Parent = root
+	local function resize()
+		local parent = root.Parent
+		if parent ~= nil then
+			local size = parent.AbsoluteSize
+			scale.Scale = math.max(0.01, math.min(size.X / 1280, size.Y / 720))
+		end
+	end
+	resize()
+	ctx.layoutConnections = ctx.layoutConnections or {}
+	if root.Parent ~= nil then
+		table.insert(ctx.layoutConnections, root.Parent:GetPropertyChangedSignal("AbsoluteSize"):Connect(resize))
+	end
+end
+
+local function getEventCanvas(ctx: any): any
+	if ctx.eventCanvas ~= nil and ctx.eventCanvas.Parent ~= nil then
+		return ctx.eventCanvas
+	end
+	local gui = getEventOverlay(ctx)
+	if gui == nil then return nil end
+	local root = Instance.new("Frame")
+	root.Name = "EventCanvas"
+	root.BackgroundTransparency = 1
+	root.AnchorPoint = Vector2.new(0.5, 0.5)
+	root.Position = UDim2.fromScale(0.5, 0.5)
+	root.Size = UDim2.fromOffset(1280, 720)
+	root.Parent = gui
+	bindCanvas(ctx, root)
+	ctx.eventCanvas = root
+	return root
+end
+
+local DAY_ROOMS = {OpenField = true, CloudDoors = true, HighSchool = true, Shore = true, Izzyday = true,
+	WhiteGallery = true, Kora = true, Mustard = true, LivingRoom = true, PizzaTime = true, Yuh = true}
+local LIGHTING_PROPERTIES = {"ClockTime", "Brightness", "Ambient", "OutdoorAmbient", "ExposureCompensation",
+	"EnvironmentDiffuseScale", "EnvironmentSpecularScale", "ColorShift_Top", "ColorShift_Bottom", "FogStart", "FogEnd",
+	"FogColor", "GlobalShadows"}
+
+local StageScenery = {}
+StageScenery.colors = {Color3.fromHex("00F7FF"), Color3.fromHex("00FF22"), Color3.fromHex("FF00F7"),
+	Color3.fromHex("FF1313"), Color3.fromHex("FBFF00")}
+
+function StageScenery.beat(ctx: any, ms: number): number
+	local start, beat, bpm = 0, 0, ctx.bpm or 100
+	for _, change in ipairs(ctx.stageTempo or {}) do
+		if change.startTime > ms then break end
+		beat += (change.startTime - start) * bpm / 60000
+		start, bpm = change.startTime, change.bpm
+	end
+	return beat + (ms - start) * bpm / 60000
+end
+
+function StageScenery.prepare(ctx: any, decoded: any)
+	ctx.stageTempo = rawget(decoded, "bpmChanges") or {}
+	ctx.stagePulses, ctx.stageLights, ctx.stageKilns = {}, {}, {{t = 0, value = 0, beat = 0}}
+	for _, group in ipairs(decoded.song.events or {}) do
+		for _, event in ipairs(group[2] or {}) do
+			if event[1] == "Add Camera Zoom" then
+				table.insert(ctx.stagePulses, {t = group[1]})
+			elseif event[1] == "Blammed Lights" then
+				table.insert(ctx.stageLights, {t = group[1], value = tonumber(event[2]) or 0})
+			end
+		end
+	end
+	local callbacks = ctx.stageSceneInfo and ctx.stageSceneInfo.callbacks
+	if callbacks and callbacks.kind == "firebrand"
+		and callbacks.sourceSha256 == "801d1675de4e616bd5296b8765798bb98395177f7e1f57a99517af6080b64c5b" then
+		for _, event in ipairs(decoded.pfnEvents or {}) do
+			local params = event.params or {}
+			local mode = tonumber(params[2])
+			if event.name == "HScript Call" and params[1] == "beatSwitch" and mode and mode >= 0 and mode <= 4 then
+				table.insert(ctx.stageKilns, {t = event.time, value = mode,
+					beat = math.floor(StageScenery.beat(ctx, event.time))})
+			end
+		end
+	end
+	for _, list in ipairs({ctx.stagePulses, ctx.stageLights, ctx.stageKilns}) do
+		table.sort(list, function(a: any, b: any) return a.t < b.t end)
+	end
+end
+
+function StageScenery.at(list: any, ms: number): any
+	local lo, hi = 0, #list
+	while lo < hi do
+		local mid = math.ceil((lo + hi) / 2)
+		if list[mid].t <= ms then lo = mid else hi = mid - 1 end
+	end
+	return list[lo]
+end
+
+function StageScenery.transition(opening: string, changes: any, i: number): any
+	local change = changes[i]
+	local before = if i == 1 then change.t else change.t - changes[i - 1].t
+	local after = if i == #changes then math.huge else changes[i + 1].t - change.t
+	local duration = 0
+	if math.min(before, after) >= 260 and change.map ~= "DeadLight" then
+		if string.match(change.map, "^Forest") then duration = 420
+		elseif string.match(change.map, "^Fracture") then duration = 115
+		elseif change.map ~= "LostSignal" then duration = 210 end
+	end
+	return {t = change.t, duration = math.min(duration, after * 0.45),
+		previous = if i == 1 then opening else changes[i - 1].map}
+end
+
+function StageScenery.mount(room: any, sourcePivot: any, scale: number): any
+	if room:GetAttribute("ProfileVersion") ~= 3 then return nil end
+	local props = room:FindFirstChild("Scenery")
+	if props == nil then return nil end
+	local look = {room = room, frame = room:GetPivot(), scale = scale, emitters = {}, moving = {}, kilns = {},
+		lastStep = -1, lastColor = -1}
+	for _, part in ipairs(props:GetDescendants()) do
+		if not part:IsA("BasePart") or part.Transparency >= 1 then continue end
+		local label, name = part.Name, room.Name
+		local kiln = if name == "Firebrand" then tonumber(string.match(label, "^BeatLight(%d+)$")) else nil
+		if kiln and kiln >= 1 and kiln <= 8 then
+			look.kilns[kiln] = {part = part, lamp = part:FindFirstChildWhichIsA("PointLight")}
+		elseif (name == "OpenField" and (label == "LanternGlass" or label == "LampPool"))
+			or (name == "CloudDoors" and (label == "PortalEdge" or label == "ThresholdLight" or label == "DoorSpill"))
+			or (name == "Philly" and label == "Window") then
+			local lamp = part:FindFirstChildWhichIsA("PointLight")
+			table.insert(look.emitters, {part = part, base = part.Color, alpha = part.Transparency,
+				lamp = lamp, level = if lamp then lamp.Brightness else 0})
+		end
+		local pivot = part:GetAttribute(if name == "Ena" then "FloatPivot" else "BurstPivot")
+		local delta = part:GetAttribute("BurstVector")
+		local phase = part:GetAttribute("Phase")
+		if (name == "Ena" or string.match(name, "^Fracture")) and typeof(pivot) == "Vector3"
+			and (name == "Ena" or typeof(delta) == "Vector3") then
+			table.insert(look.moving, {part = part, home = look.frame:ToObjectSpace(part.CFrame),
+				pivot = sourcePivot:PointToObjectSpace(pivot) * scale, delta = delta or Vector3.zero})
+		elseif name == "GuardianRed" and label == "Rift" and type(phase) == "number" then
+			table.insert(look.moving, {part = part, home = look.frame:ToObjectSpace(part.CFrame), phase = phase})
+		end
+	end
+	return look
+end
+
+function StageScenery.draw(ctx: any, ms: number)
+	local look = ctx.stageScenery
+	if look == nil or ctx.cuesHidden then return end
+	local reduced = ctx.reducedMotion == true or game:GetService("GuiService").ReducedMotionEnabled
+	local beat = StageScenery.beat(ctx, ms)
+	local cue = StageScenery.at(ctx.stagePulses or {}, ms)
+	local pulse = if reduced or cue == nil then 0 else math.exp((cue.t - ms) / 160)
+	local lightCue = StageScenery.at(ctx.stageLights or {}, ms)
+	local light = if lightCue then lightCue.value else nil
+	local name = look.room.Name
+	local step, color = 0, 0
+	if name == "Philly" then
+		color = if reduced then 1 else (math.floor(math.max(beat, 0) / 4) * 3) % #StageScenery.colors + 1
+		step = if reduced then 18 elseif ms <= 0 then 0 else math.round(24 * (1 - 0.85 * ((beat / 4) % 1) ^ 3))
+	elseif name == "OpenField" then
+		color = if light and light > 0 then (light - 1) % #StageScenery.colors + 1 else 0
+		step = if color == 0 then 0 else math.round(12 + 12 * pulse)
+	elseif name == "CloudDoors" then
+		step = if light == 0 then 0 else math.round(8 + 16 * pulse)
+	end
+	if step ~= look.lastStep or color ~= look.lastColor then
+		look.lastStep, look.lastColor = step, color
+		local amount = step / 24
+		for _, emitter in ipairs(look.emitters) do
+			local part = emitter.part
+			if name == "Philly" then
+				part.Color, part.Transparency = StageScenery.colors[color], 1 - amount
+			elseif name == "OpenField" then
+				part.Color = if color == 0 then Color3.fromHex("9B784D")
+					else StageScenery.colors[color]:Lerp(Color3.new(1, 1, 1), 0.26 * pulse)
+				part.Transparency = if part.Name == "LampPool" then 1 - 0.48 * amount else 0.32 * (1 - amount)
+			else
+				part.Color = emitter.base:Lerp(Color3.new(1, 1, 1), 0.25 * pulse)
+				part.Transparency = 1 - (1 - emitter.alpha) * amount
+			end
+			if emitter.lamp then
+				emitter.lamp.Enabled, emitter.lamp.Brightness = amount > 0, emitter.level * amount * 2.15
+				emitter.lamp.Color = part.Color
+			end
+		end
+	end
+	local pattern = StageScenery.at(ctx.stageKilns or {}, ms)
+	if pattern then
+		local mode, index = pattern.value, math.floor(beat) - pattern.beat
+		for i, emitter in pairs(look.kilns) do
+			local active = mode == 0 or (mode == 1 and index % 8 == i - 1)
+				or (mode == 2 and (index + i) % 2 == 0) or (mode == 3 and index % 2 == 0)
+			local glow = if reduced then 0.53 elseif active then 0.2 + 0.8 * math.exp(-(beat % 1) * 4) else 0.06
+			emitter.part.Transparency = 0.88 * (1 - glow)
+			if emitter.lamp then emitter.lamp.Brightness, emitter.lamp.Enabled = glow * 1.35, glow > 0.08 end
+		end
+	end
+	for _, motion in ipairs(look.moving) do
+		if motion.phase then
+			local phase = ms * 0.0048 - motion.phase
+			local offset = if reduced then Vector3.zero else Vector3.new(0.35 * math.sin(phase), 0.21 * math.cos(phase * 2), 0)
+			motion.part.CFrame = look.frame * CFrame.new(offset * look.scale) * motion.home
+		else
+			local phase = ms * 0.0005
+			local delta = if reduced then Vector3.zero elseif name == "Ena"
+				then Vector3.new(-0.37 * math.cos(phase), -0.33 * math.sin(phase), 0) else motion.delta * pulse
+			local angle = if reduced then 0 elseif name == "Ena" then math.rad(0.5) * math.cos(phase * 2)
+				else pulse * 0.118 * motion.delta.X
+			motion.part.CFrame = look.frame * CFrame.new(motion.pivot + delta * look.scale)
+				* CFrame.Angles(0, 0, angle) * CFrame.new(-motion.pivot) * motion.home
+		end
+	end
+	if ctx.rep.stageScenery then
+		ctx.rep.stageScenery.reducedMotion = reduced
+		ctx.rep.stageScenery.light = light
+		ctx.rep.stageScenery.kilnMode = if pattern then pattern.value else nil
+	end
+end
+
+function StageScenery.lighting(ctx: any, ms: number)
+	local transition = ctx.stageLightingTransition
+	if transition == nil then return end
+	local reduced = ctx.reducedMotion == true or game:GetService("GuiService").ReducedMotionEnabled
+	local t = if reduced or transition.duration <= 0 then 1 else math.clamp((ms - transition.t) / transition.duration, 0, 1)
+	local mix = t * t * (3 - 2 * t)
+	local lighting = game:GetService("Lighting")
+	for _, key in ipairs(LIGHTING_PROPERTIES) do
+		local a, b = transition.from[key], transition.target[key]
+		if typeof(a) == "Color3" and typeof(b) == "Color3" then lighting[key] = a:Lerp(b, mix)
+		elseif type(a) == "number" and type(b) == "number" then
+			lighting[key] = if key == "ClockTime" then (a + ((b - a + 12) % 24 - 12) * mix) % 24 else a + (b - a) * mix
+		end
+	end
+	for _, key in ipairs({"TintColor", "Saturation", "Contrast"}) do
+		local a, b = transition.from[key], transition.target[key]
+		if typeof(a) == "Color3" and typeof(b) == "Color3" then ctx.stageGrade[key] = a:Lerp(b, mix)
+		elseif type(a) == "number" and type(b) == "number" then ctx.stageGrade[key] = a + (b - a) * mix end
+	end
+	if t >= 1 then ctx.stageLightingTransition = nil end
+end
+
+local function setStageLighting(ctx: any, mapName: string, change: any?)
+	local lighting = game:GetService("Lighting")
+	if ctx.savedLighting == nil then
+		ctx.savedLighting = {}
+		ctx.savedLightingEffects = {}
+		ctx.savedAtmospheres = {}
+		for _, key in ipairs(LIGHTING_PROPERTIES) do ctx.savedLighting[key] = lighting[key] end
+		for _, effect in ipairs(lighting:GetChildren()) do
+			if effect:IsA("PostEffect") then
+				table.insert(ctx.savedLightingEffects, {obj = effect, enabled = effect.Enabled})
+				effect.Enabled = false
+			elseif effect:IsA("Atmosphere") then
+				table.insert(ctx.savedAtmospheres, {obj = effect, density = effect.Density, haze = effect.Haze, glare = effect.Glare})
+				effect.Density, effect.Haze, effect.Glare = 0, 0, 0
+			end
+		end
+	end
+	ctx.stageLightingTransition = nil
+	local profile = if ctx.stageModel then ctx.stageModel:GetAttributes() else {}
+	if profile.ProfileVersion == 3 then
+		for _, key in ipairs(LIGHTING_PROPERTIES) do
+			if profile[key] ~= nil then lighting[key] = profile[key] end
+		end
+		lighting.ColorShift_Top, lighting.ColorShift_Bottom = Color3.new(0, 0, 0), Color3.new(0, 0, 0)
+		if ctx.stageGrade == nil then
+			ctx.stageGrade = Instance.new("ColorCorrectionEffect")
+			ctx.stageGrade.Name = "PFNStageGrade"
+			ctx.stageGrade.Parent = lighting
+		end
+		for _, key in ipairs({"TintColor", "Saturation", "Contrast"}) do ctx.stageGrade[key] = profile[key] end
+		if change and change.duration > 0 then
+			local previous = loadStageTemplate(change.previous, ctx.stageSceneInfo.stageMapsPath)
+			if previous and previous:GetAttribute("ProfileVersion") == 3 then
+				ctx.stageLightingTransition = {t = change.t, duration = change.duration,
+					from = previous:GetAttributes(), target = profile}
+			end
+		end
+		ctx.rep.lighting = {mode = "profile", map = mapName, palette = profile.Grade, profileVersion = profile.ProfileVersion}
+		return
+	end
+	if ctx.stageGrade then ctx.stageGrade:Destroy(); ctx.stageGrade = nil end
+	local day = DAY_ROOMS[mapName] == true
+	lighting.ClockTime = if day then 14 else 0
+	lighting.Brightness = if day then 1.2 else 0
+	lighting.Ambient = if day then Color3.fromRGB(125, 125, 125) else Color3.fromRGB(52, 52, 66)
+	lighting.OutdoorAmbient = lighting.Ambient
+	lighting.ExposureCompensation = 0
+	lighting.EnvironmentDiffuseScale = 0
+	lighting.EnvironmentSpecularScale = 0
+	lighting.ColorShift_Top = Color3.new(0, 0, 0)
+	lighting.ColorShift_Bottom = Color3.new(0, 0, 0)
+	lighting.FogStart = 100000
+	lighting.FogEnd = 100001
+	ctx.rep.lighting = {mode = if day then "day" else "night", map = mapName}
+end
+
+local function restoreStageLighting(ctx: any)
+	ctx.stageLightingTransition = nil
+	if ctx.stageGrade then ctx.stageGrade:Destroy(); ctx.stageGrade = nil end
+	if ctx.savedLighting ~= nil then
+		local lighting = game:GetService("Lighting")
+		for key, value in pairs(ctx.savedLighting) do lighting[key] = value end
+		for _, record in ipairs(ctx.savedLightingEffects or {}) do
+			if record.obj.Parent ~= nil then record.obj.Enabled = record.enabled end
+		end
+		for _, record in ipairs(ctx.savedAtmospheres or {}) do
+			if record.obj.Parent ~= nil then
+				record.obj.Density, record.obj.Haze, record.obj.Glare = record.density, record.haze, record.glare
+			end
+		end
+		ctx.savedLighting = nil
+		ctx.savedLightingEffects = nil
+		ctx.savedAtmospheres = nil
+	end
 end
 
 -- Custom stage presentation: clone the resolved map beside the native solo
@@ -1880,9 +2832,12 @@ local function hideStageCues(ctx: any)
 	ctx.cuesHidden = true
 	for _, rec in ctx.stageCueObjects or {} do
 		pcall(function()
-			rec.obj.Visible = false
-			if rec.obj:IsA("VideoFrame") and rec.obj.Playing then
+			if rec.mode == "sound" then rec.obj:Stop() else rec.obj.Visible = false end
+			if rec.mode ~= "sound" and rec.obj:IsA("VideoFrame") and rec.obj.Playing then
 				rec.obj:Pause()
+			end
+			if rec.audio ~= nil and rec.audio.Playing then
+				rec.audio:Stop()
 			end
 		end)
 	end
@@ -1897,15 +2852,16 @@ local function buildStageModel(ctx: any, mapName: string): any
 		return nil, "stage model unavailable: " .. mapName
 	end
 	local clone = template:Clone()
+	local authored = template:GetAttribute("SceneVersion") == 2
 	for _, d in ipairs(clone:GetDescendants()) do
 		if d:IsA("BasePart") then
 			d.CanCollide = false
 			d.CanQuery = false
 			d.CanTouch = false
-			d.CastShadow = false
+			if not authored then d.CastShadow = false end
 			-- Generic no-art rooms ship pure-black scenery; lift it to a
 			-- readable dark grey instead of a black slab.
-			if d.Color == Color3.new(0, 0, 0) then
+			if not authored and d.Color == Color3.new(0, 0, 0) then
 				d.Color = Color3.fromRGB(70, 70, 78)
 			end
 		end
@@ -1945,7 +2901,7 @@ local function buildStageModel(ctx: any, mapName: string): any
 	clone:PivotTo(CFrame.new(pivot.Position.X, floorY, pivot.Position.Z) * rot)
 	clone:ScaleTo(1.5)
 	local floor = clone:FindFirstChild("Floor", true)
-	if floor ~= nil and floor:IsA("BasePart") then
+	if not authored and floor ~= nil and floor:IsA("BasePart") then
 		for _, lx in ipairs({ -8, 8 }) do
 			local att = Instance.new("Attachment")
 			att.Name = "PFNStageLight"
@@ -1960,16 +2916,16 @@ local function buildStageModel(ctx: any, mapName: string): any
 			lamp.Parent = att
 		end
 	end
-	return clone
+	return clone, nil, StageScenery.mount(clone, template:GetPivot(), clone:GetScale() / template:GetScale())
 end
 
 -- Swaps the active room for a later (or earlier, when seeking) map. The old
 -- clone is only removed after the replacement is mounted.
-local function switchStageMap(ctx: any, mapName: string): boolean
+local function switchStageMap(ctx: any, mapName: string, change: any?): boolean
 	if ctx.stageModel == nil or ctx.stageMapName == mapName or ctx.cuesHidden then
 		return false
 	end
-	local ok, clone = pcall(buildStageModel, ctx, mapName)
+	local ok, clone, _, look = pcall(buildStageModel, ctx, mapName)
 	if not ok or typeof(clone) ~= "Instance" then
 		ctx.stageSwitchErr = tostring(clone)
 		local sc = ctx.rep.stageScene
@@ -1982,6 +2938,11 @@ local function switchStageMap(ctx: any, mapName: string): boolean
 	local old = ctx.stageModel
 	ctx.stageModel = clone
 	ctx.stageMapName = mapName
+	ctx.stageScenery = look
+	ctx.rep.stageScenery = if look then {map = mapName, emitters = #look.emitters, moving = #look.moving,
+		kilns = #look.kilns} else nil
+	if ctx.stageGlowBackground ~= nil then ctx.stageGlowBackground.Adornee = clone end
+	setStageLighting(ctx, mapName, change)
 	if old ~= nil then
 		pcall(function()
 			old:Destroy()
@@ -1998,19 +2959,27 @@ end
 local function syncStageCues(ctx: any, rawMs: number)
 	local info = ctx.stageSceneInfo
 	local t = rawMs
-	if t < 0 then
-		local wall = (os.clock() - (ctx.stageClock0 or os.clock())) * 1000
-		t = math.max(t, -(info.prerollMax or 0) + wall)
-	end
 	if ctx.stageModel ~= nil and type(info.changes) == "table" and #info.changes > 0 then
 		local want = info.mapName
-		for _, change in ipairs(info.changes) do
+		local transition = nil
+		for index, change in ipairs(info.changes) do
 			if t >= change.t then
 				want = change.map
+				transition = StageScenery.transition(info.mapName, info.changes, index)
 			end
 		end
 		if want ~= ctx.stageMapName then
-			switchStageMap(ctx, want)
+			switchStageMap(ctx, want, transition)
+		end
+	end
+	if (ctx.stageScenery ~= nil or ctx.stageLightingTransition ~= nil) and not ctx.stageSceneryFailed then
+		local okLook, errLook = pcall(function()
+			StageScenery.lighting(ctx, t)
+			StageScenery.draw(ctx, t)
+		end)
+		if not okLook then
+			ctx.stageSceneryFailed = true
+			ctx.rep.stageSceneryError = tostring(errLook)
 		end
 	end
 	local objs = ctx.stageCueObjects
@@ -2018,16 +2987,94 @@ local function syncStageCues(ctx: any, rawMs: number)
 		return
 	end
 	local playing = ctx.phase == "playing" or ctx.phase == "finishing" or ctx.phase == "preparing"
+	local visibleImages: { [string]: any } = {}
 	for _, rec in ipairs(objs) do
 		local cue = rec.cue
 		local obj = rec.obj
 		local start = if cue.preRoll then -(info.prerollMax or 0) + cue.t0 else cue.t0
 		local stop = if cue.preRoll then -(info.prerollMax or 0) + cue.t1 else cue.t1
-		local active = playing and not ctx.cuesHidden and t >= start and t < stop
-		obj.Visible = active
-		if cue.kind == "video" then
-			if active and not obj.IsLoaded and not rec.failedCounted and (t - start) > 2000 then
-				-- Live-client custom assets cannot load MP4s; count once.
+		local cueTime = t
+		local active = playing and not ctx.cuesHidden and cueTime >= start and cueTime < stop
+		if cue.ending ~= nil and ctx.ending ~= cue.ending then
+			active = false
+		end
+		if cue.preRoll and ctx.skipPreRollCues then
+			active = false
+		end
+		if rec.mode ~= "sound" then obj.Visible = active end
+		if rec.mode == "sound" then
+			local songPlayer = rawget(ctx.refs.globals, "songPlayer")
+			local paused = type(songPlayer) == "table" and rawget(songPlayer, "paused") == true
+			local position = math.max(0, (cueTime - start) / 1000 * cue.rate)
+			obj.PlaybackSpeed = math.max(0.01, cue.rate * (ctx.rate or 1))
+			if active and obj.IsLoaded and obj.TimeLength > 0 and (cue.loop or position < obj.TimeLength) then
+				if cue.loop and obj.TimeLength > 0 then position %= obj.TimeLength end
+				if paused then
+					if obj.Playing then obj:Pause() end
+				else
+					if not rec.triggered or math.abs(obj.TimePosition - position) > 0.16 then
+						obj.TimePosition = position
+					end
+					if not obj.Playing then obj:Play() end
+				end
+				rec.triggered = true
+			else
+				if obj.Playing or rec.triggered then obj:Stop() end
+				rec.triggered = false
+			end
+		elseif rec.mode == "cutscene" then
+			if active then
+				local clip = rec.clip
+				local elapsedMs = math.max(0, (cueTime - start) * (cue.rate or 1))
+				if cue.loop and clip.durationMs > 0 then
+					elapsedMs %= clip.durationMs
+				elseif elapsedMs > clip.durationMs then
+					elapsedMs = clip.durationMs
+				end
+				local frame = math.clamp(math.floor(elapsedMs * clip.fps / 1000), 0, clip.frameCount - 1)
+				if frame ~= rec.frame then
+					local cells = clip.cols * clip.rows
+					local cell = frame % cells
+					local pageIndex = frame // cells + 1
+					local page = rec.pages[pageIndex]
+					if page ~= nil then
+						page.ImageRectOffset = Vector2.new(
+							(cell % clip.cols) * clip.frameSize[1],
+							(cell // clip.cols) * clip.frameSize[2]
+						)
+						page.Visible = true
+						for index, other in pairs(rec.pages) do
+							if index ~= pageIndex and other ~= nil then
+								other.Visible = false
+							end
+						end
+						rec.frame = frame
+						rec.page = pageIndex
+					end
+				end
+				local audio = rec.audio
+				if audio ~= nil and audio.IsLoaded then
+					audio.Volume = if cue.muted then 0 elseif cue.volume ~= nil then math.clamp(cue.volume, 0, 1)
+						elseif cue.preRoll then 0.48 else 1
+					audio.PlaybackSpeed = math.max(0.01, (ctx.rate or 1) * (cue.rate or 1))
+					local targetSec = elapsedMs / 1000
+					local songPlayer = rawget(ctx.refs.globals, "songPlayer")
+					local paused = type(songPlayer) == "table" and rawget(songPlayer, "paused") == true
+					if not paused and math.abs(audio.TimePosition - targetSec) > 0.16 then
+						audio.TimePosition = targetSec
+					end
+					if paused and audio.Playing then
+						audio:Pause()
+					elseif not paused and not audio.Playing and (cue.loop or elapsedMs < clip.durationMs) then
+						audio:Play()
+					end
+				end
+			elseif rec.audio ~= nil and rec.audio.Playing then
+				rec.audio:Stop()
+			end
+		elseif cue.kind == "video" then
+			if active and not obj.IsLoaded and not rec.failedCounted and (cueTime - start) > 2000 then
+				-- Raw local MP4s cannot load in the live client; count once.
 				rec.failedCounted = true
 				local sc = ctx.rep.stageScene
 				if type(sc) == "table" and (sc.cuesFailed == nil or type(sc.cuesFailed) == "number") then
@@ -2035,7 +3082,7 @@ local function syncStageCues(ctx: any, rawMs: number)
 				end
 			end
 			if active and obj.IsLoaded then
-				local pos = (t - start) / 1000 * cue.rate
+				local pos = (cueTime - start) / 1000 * cue.rate
 				if cue.loop and obj.TimeLength > 0 then
 					pos %= obj.TimeLength
 				end
@@ -2048,13 +3095,29 @@ local function syncStageCues(ctx: any, rawMs: number)
 			elseif obj.Playing then
 				obj:Pause()
 			end
-		elseif cue.titleCard and active then
-			local fadeIn = math.clamp((t - start) / 1000, 0, 1)
-			local fadeOut = math.clamp((stop - t) / 1000, 0, 1)
-			obj.ImageTransparency = 1 - math.min(fadeIn, fadeOut)
+		elseif active then
+			local previous = visibleImages[cue.path]
+			if previous ~= nil then previous.Visible = false end
+			visibleImages[cue.path] = obj
+			local elapsed = math.max(0, cueTime - start)
+			local opacity = cue.opacity or 1
+			if cue.fadeIn and cue.fadeIn > 0 then opacity *= math.min(1, elapsed / cue.fadeIn) end
+			if cue.fadeOut and cue.fadeOut > 0 then opacity *= math.max(0, math.min(1, (stop - cueTime) / cue.fadeOut)) end
+			if cue.sheet ~= nil then
+				local w, h, cols, count = table.unpack(cue.sheet)
+				local frame = math.max(0, math.floor(cue.frame or (elapsed * cue.fps / 1000)))
+				frame = if cue.loop then frame % count else math.min(frame, count - 1)
+				obj.ImageRectOffset = Vector2.new((frame % cols) * w, math.floor(frame / cols) * h)
+			end
+			if cue.titleCard then
+				opacity *= math.min(math.clamp(elapsed / 1000, 0, 1), math.clamp((stop - cueTime) / 1000, 0, 1))
+			end
+			obj.ImageTransparency = 1 - opacity
 		end
 	end
 end
+
+local loadPilotAsset: any
 
 local function createStageCues(ctx: any): number
 	local gui = getEventOverlay(ctx)
@@ -2068,13 +3131,133 @@ local function createStageCues(ctx: any): number
 	container.ZIndex = 1
 	container.Parent = gui
 	ctx.cueContainer = container
+	local warmup = Instance.new("Frame")
+	warmup.Name = "CueWarmup"
+	warmup.BackgroundTransparency = 1
+	warmup.BorderSizePixel = 0
+	warmup.AnchorPoint = Vector2.new(0.5, 0.5)
+	warmup.Position = UDim2.fromScale(0.5, 0.5)
+	warmup.Size = UDim2.fromOffset(3, 3)
+	warmup.ZIndex = 0
+	warmup.Parent = container
+	local preload: { any } = {}
+	local samples: { any } = {}
+	local imageSamples: { any } = {}
+	local soundSamples: { any } = {}
+	local warmedImages: { any } = {}
+	local function warmImage(image: any, parent: any)
+		table.insert(warmedImages, {image = image, parent = parent, position = image.Position,
+			size = image.Size, anchor = image.AnchorPoint, transparency = image.ImageTransparency})
+		image.AnchorPoint = Vector2.zero
+		image.Position = UDim2.fromScale(0, 0)
+		image.Size = UDim2.fromScale(1, 1)
+		image.ImageTransparency = 0.98
+		image.Visible = true
+		image.Parent = warmup
+	end
 	local failed = 0
+	local cueErrors: { string } = {}
 	local objs: { any } = {}
 	for _, cue in ipairs(ctx.stageSceneInfo.cues) do
-		local ok, obj = pcall(function()
+		local ok, rec = pcall(function()
+			if cue.kind == "sound" then
+				local asset = loadPilotAsset(ctx.basePath, cue.path)
+				if asset == nil then return {failed = true, reason = "sound asset unavailable"} end
+				local sound = Instance.new("Sound")
+				sound.Name = "EventSound"
+				sound.SoundId = asset
+				sound.Volume = cue.volume or 1
+				sound.PlaybackSpeed = cue.rate * (ctx.rate or 1)
+				sound.Looped = cue.loop
+				sound.Parent = container
+				table.insert(preload, sound)
+				table.insert(soundSamples, sound)
+				return {mode = "sound", obj = sound}
+			end
+			if cue.kind == "video" and type(cue.cutscene) == "string" and isSafeRel(cue.cutscene) then
+				local okRead, cutText = readWorkspaceText(joinPath(ctx.basePath, cue.cutscene))
+				if not okRead then
+					return { failed = true, reason = "cutscene manifest read failed: " .. tostring(cutText) }
+				end
+				local okDecode, decoded = decodeJson(cutText)
+				if not okDecode then
+					return { failed = true, reason = "cutscene manifest decode failed: " .. tostring(decoded) }
+				end
+				local clip, clipErr = normalizePilotCutscene(decoded)
+				if clip == nil then
+					return { failed = true, reason = tostring(clipErr or "cutscene manifest invalid") }
+				end
+				local frameRoot = Instance.new("Frame")
+				frameRoot.Name = "StageCueCutscene"
+				frameRoot.BackgroundTransparency = 1
+				frameRoot.BorderSizePixel = 0
+				frameRoot.ZIndex = 2
+				frameRoot.ClipsDescendants = true
+				local rect = cue.rect
+				if type(rect) == "table" then
+					frameRoot.AnchorPoint = Vector2.new(0, 0)
+					frameRoot.Position = UDim2.fromScale(rect[1], rect[2])
+					frameRoot.Size = UDim2.fromScale(rect[3], rect[4])
+				else
+					frameRoot.AnchorPoint = Vector2.new(0.5, 0.5)
+					frameRoot.Position = UDim2.fromScale(0.5, 0.5)
+					frameRoot.Size = UDim2.fromScale(1, 1)
+				end
+				local pages: { any } = {}
+				for index, rel in ipairs(clip.pages) do
+					local _, content = loadPilotAsset(ctx.basePath, rel)
+					if content == nil then
+						frameRoot:Destroy()
+						return { failed = true, reason = "cutscene page content failed: " .. tostring(rel) }
+					end
+					local image = Instance.new("ImageLabel")
+					image.Name = "Page" .. tostring(index)
+					image.BackgroundTransparency = 1
+					image.BorderSizePixel = 0
+					image.ImageContent = content
+					image.Position = UDim2.fromScale(0, 0)
+					image.Size = UDim2.fromScale(1, 1)
+					image.ZIndex = 2
+					image.Visible = false
+					image.ImageRectSize = Vector2.new(clip.frameSize[1], clip.frameSize[2])
+					image.ScaleType = if cue.stretch then Enum.ScaleType.Stretch else Enum.ScaleType.Fit
+					image.Parent = frameRoot
+					pages[index] = image
+				end
+				frameRoot.Visible = false
+				frameRoot.Parent = container
+				local audioUri = select(1, loadPilotAsset(ctx.basePath, clip.audio))
+				local audio: any = nil
+				if type(audioUri) == "string" and audioUri ~= "" then
+					local okSound, sound = pcall(function()
+						local s = Instance.new("Sound")
+						s.Name = "StageCueCutsceneAudio"
+						s.SoundId = audioUri
+						s.Volume = if cue.muted then 0 elseif cue.volume ~= nil then math.clamp(cue.volume, 0, 1)
+							elseif cue.preRoll then 0.48 else 1
+						s.Looped = false
+						s.Parent = container
+						return s
+					end)
+					if okSound and sound ~= nil then
+						audio = sound
+						table.insert(preload, sound)
+						table.insert(soundSamples, sound)
+					end
+				end
+				return {
+					mode = "cutscene",
+					obj = frameRoot,
+					clip = clip,
+					pages = pages,
+					frame = -1,
+					page = 0,
+					audio = audio,
+				}
+			end
 			local content = loadLocalContent(ctx.basePath, cue.path)
 			if content == nil then
-				return nil
+				return { failed = true }
 			end
 			if cue.kind == "video" then
 				local v = Instance.new("VideoFrame")
@@ -2083,11 +3266,12 @@ local function createStageCues(ctx: any): number
 				v.BackgroundTransparency = 1
 				v.ZIndex = 2
 				v.VideoContent = content
-				v.Volume = if cue.preRoll then 0.48 else 0
+				v.Volume = if cue.muted then 0 elseif cue.volume ~= nil then math.clamp(cue.volume, 0, 1)
+					elseif cue.preRoll then 0.48 else 1
 				v.Looped = cue.loop
 				v.Visible = false
 				v.Parent = container
-				return v
+				return { mode = "rawvideo", obj = v }
 			end
 			local im = Instance.new("ImageLabel")
 			im.Name = "StageCueImage"
@@ -2100,22 +3284,120 @@ local function createStageCues(ctx: any): number
 				im.AnchorPoint = Vector2.new(0, 0)
 				im.Position = UDim2.fromScale(rect[1], rect[2])
 				im.Size = UDim2.fromScale(rect[3], rect[4])
-				im.ScaleType = Enum.ScaleType.Fit
+				im.ScaleType = if cue.stretch then Enum.ScaleType.Stretch else Enum.ScaleType.Fit
 			else
 				im.AnchorPoint = Vector2.new(0.5, 0.5)
 				im.Position = UDim2.fromScale(0.5, 0.5)
 				im.Size = UDim2.fromScale(1, 1)
 				im.ScaleType = if cue.stretch then Enum.ScaleType.Stretch else Enum.ScaleType.Fit
 			end
+			if cue.sheet ~= nil then im.ImageRectSize = Vector2.new(cue.sheet[1], cue.sheet[2]) end
 			im.Visible = false
 			im.Parent = container
-			return im
+			return { mode = "image", obj = im }
 		end)
-		if ok and obj ~= nil then
-			table.insert(objs, { cue = cue, obj = obj })
+		if ok and type(rec) == "table" and rec.failed ~= true and rec.obj ~= nil then
+			rec.cue = cue
+			if rec.mode == "cutscene" then
+				for _, image in ipairs(rec.pages) do
+					warmImage(image, rec.obj)
+					table.insert(preload, image)
+					table.insert(samples, image)
+				end
+			elseif rec.mode == "image" then
+				warmImage(rec.obj, container)
+				table.insert(preload, rec.obj)
+				table.insert(imageSamples, rec.obj)
+			end
+			table.insert(objs, rec)
 		else
 			failed += 1
+			if #cueErrors < 4 then
+				if ok and type(rec) == "table" then
+					table.insert(
+						cueErrors,
+						"cue "
+							.. tostring(cue.kind)
+							.. " asset load failed: "
+							.. tostring(cue.cutscene or cue.path)
+							.. tostring(rec.reason and (" (" .. tostring(rec.reason) .. ")") or "")
+					)
+				else
+					table.insert(cueErrors, "cue " .. tostring(cue.kind) .. " error: " .. tostring(rec))
+				end
+			end
 		end
+	end
+	-- Load all converted cutscene pages before the song can start so the first
+	-- frames never flash blank while local images decode.
+	if #preload > 0 then
+		local contentProvider = game:GetService("ContentProvider")
+		if contentProvider ~= nil then
+			pcall(function()
+				contentProvider:PreloadAsync(preload)
+			end)
+		end
+		local deadline = os.clock() + 6
+		repeat
+			local missing = 0
+			for _, sample in ipairs(samples) do
+				if sample.Parent ~= nil and not sample.IsLoaded then
+					missing += 1
+				end
+			end
+			for _, sample in ipairs(imageSamples) do
+				if sample.Parent ~= nil and not sample.IsLoaded then missing += 1 end
+			end
+			for _, sound in ipairs(soundSamples) do
+				if sound.Parent ~= nil and not sound.IsLoaded then
+					missing += 1
+				end
+			end
+			if missing == 0 or not ctx.alive or os.clock() >= deadline then
+				break
+			end
+			task.wait(0.03)
+		until false
+	end
+	local preloadedPages = 0
+	for _, sample in ipairs(samples) do
+		if sample.IsLoaded then
+			preloadedPages += 1
+		end
+	end
+	local preloadedSounds = 0
+	for _, sound in ipairs(soundSamples) do
+		if sound.IsLoaded then
+			preloadedSounds += 1
+		end
+	end
+	local preloadedImages = 0
+	for _, sample in ipairs(imageSamples) do
+		if sample.IsLoaded then preloadedImages += 1 end
+	end
+	for _, saved in ipairs(warmedImages) do
+		local image = saved.image
+		image.Visible = false
+		image.Position, image.Size, image.AnchorPoint = saved.position, saved.size, saved.anchor
+		image.ImageTransparency = saved.transparency
+		image.Parent = saved.parent
+	end
+	warmup:Destroy()
+	if type(ctx.rep.stageScene) == "table" then
+		ctx.rep.stageScene.cuesFailed = failed
+		if #samples > 0 then
+			ctx.rep.stageScene.cutscenePagesTotal = #samples
+			ctx.rep.stageScene.cutscenePagesPreloaded = preloadedPages
+		end
+		if #soundSamples > 0 then
+			ctx.rep.stageScene.cutsceneSoundsTotal = #soundSamples
+			ctx.rep.stageScene.cutsceneSoundsPreloaded = preloadedSounds
+		end
+		ctx.rep.stageScene.imagesTotal = #imageSamples
+		ctx.rep.stageScene.imagesPreloaded = preloadedImages
+	end
+	if #cueErrors > 0 and type(ctx.rep.stageScene) == "table" then
+		ctx.rep.stageScene.cueErrors = cueErrors
 	end
 	ctx.stageCueObjects = objs
 	return failed
@@ -2145,6 +3427,1435 @@ local function restoreLobbyPark(ctx: any)
 	ctx.parkedLobby = nil
 end
 
+local function prepareStageSurroundings(ctx: any)
+	local stage = ctx.soloStage
+	ctx.stageBgChanges = {}
+	ctx.stageGuiChanges = {}
+	local internals = stage:FindFirstChild("Internals")
+	if internals ~= nil then
+		for _, name in ipairs({ "Speaker", "Speaker_Outline", "Bolts" }) do
+			local mesh = internals:FindFirstChild(name)
+			if mesh ~= nil and mesh:IsA("BasePart") then
+				table.insert(ctx.stageBgChanges, { obj = mesh, before = mesh.Transparency })
+				mesh.Transparency = 1
+			end
+		end
+		-- The hologram screen (with the lobby board) would float in the
+		-- middle of the custom room; hide it for the run and restore after.
+		local hologram = internals:FindFirstChild("Hologram")
+		if hologram ~= nil and hologram:IsA("BasePart") then
+			table.insert(ctx.stageBgChanges, {
+				obj = hologram,
+				before = if ctx.hologramBefore ~= nil then ctx.hologramBefore else hologram.Transparency,
+			})
+			hologram.Transparency = 1
+		end
+		if hologram ~= nil then
+			for _, d in ipairs(hologram:GetDescendants()) do
+				if d:IsA("SurfaceGui") and d.Enabled then
+					table.insert(ctx.stageGuiChanges, { obj = d, before = d.Enabled })
+					d.Enabled = false
+				end
+			end
+		end
+	end
+	-- The lobby spot sits in a gap between slabs. A hidden solid deck keeps
+	-- the character out of the void while a room plays and after it ends.
+	local deck = workspace:FindFirstChild("PFNCustomSongsDeck")
+	if deck == nil then
+		local deckSpot: any = ctx.soloSpotInstance
+		if deckSpot == nil or not deckSpot:IsA("BasePart") then
+			local spots = stage:FindFirstChild("Spots")
+			deckSpot = spots and spots:FindFirstChild("BF") or nil
+		end
+		local deckPivot = stage:GetPivot().Position
+		local spotY = if deckSpot ~= nil then deckSpot.Position.Y + deckSpot.Size.Y / 2 else deckPivot.Y
+		deck = Instance.new("Part")
+		deck.Name = "PFNCustomSongsDeck"
+		deck.Anchored = true
+		deck.CanCollide = true
+		deck.CanQuery = false
+		deck.CanTouch = false
+		deck.CastShadow = false
+		deck.TopSurface = Enum.SurfaceType.Smooth
+		deck.BottomSurface = Enum.SurfaceType.Smooth
+		deck.Transparency = 1
+		deck.Size = Vector3.new(36, 1, 26)
+		deck.CFrame = CFrame.new(deckPivot.X, spotY - 3.2, deckPivot.Z)
+		deck.Parent = workspace
+	end
+	parkLobby(ctx)
+	ctx.stageClock0 = os.clock()
+end
+
+-- ---------------------------------------------------------------------------
+-- Pilot cutscene (Game Guardians): pre-song cutscene pages and dialogue audio
+-- read from the workspace pilot/cutscene folder, shown over the ordinary 3D
+-- StageMaps room (GuardianStage -> GuardianRed). Fails soft: a missing
+-- cutscene starts the song directly; missing media shows a notice and starts
+-- the song.
+-- ---------------------------------------------------------------------------
+
+local function newPilotScreenGui(playerGui: any, name: string, displayOrder: number): any
+	local gui = Instance.new("ScreenGui")
+	gui.Name = name
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = displayOrder
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = playerGui
+	return gui
+end
+
+loadPilotAsset = function(rootPath: string, rel: any): (string?, any)
+	if not isSafeRel(rel) or type(getcustomassetFn) ~= "function" then
+		return nil, nil
+	end
+	local okUri, uri = pcall(getcustomassetFn, joinPath(rootPath, rel))
+	if not okUri or type(uri) ~= "string" or uri == "" then
+		return nil, nil
+	end
+	local okContent, content = pcall(function()
+		return Content.fromUri(uri)
+	end)
+	if not okContent then
+		return uri, nil
+	end
+	local isContent = false
+	pcall(function()
+		isContent = typeof(content) == "Content"
+	end)
+	if not isContent then
+		return uri, nil
+	end
+	return uri, content
+end
+
+local function setPilotAttr(ctx: any, name: string, value: any)
+	local gui = ctx.pilotNoticeGui
+	if gui ~= nil and gui.Parent ~= nil then
+		pcall(function()
+			gui:SetAttribute(name, value)
+		end)
+	end
+end
+
+local function setPilotMediaError(ctx: any, message: string)
+	local state = ctx.pilotState
+	if state ~= nil then
+		state.mediaError = message
+		if state.notice ~= nil and state.notice.Parent ~= nil then
+			state.notice.Text = message
+			state.notice.Visible = true
+		end
+	end
+	local info = type(ctx.introInfo) == "table" and ctx.introInfo or ctx.pilotInfo
+	local report = type(info) == "table" and info.report or nil
+	if type(report) == "table" then
+		report.mediaError = message
+	end
+	setPilotAttr(ctx, "MediaError", message)
+	if ctx.pilotNoticeGui ~= nil and ctx.pilotNoticeGui.Parent ~= nil then
+		pcall(function()
+			ctx.pilotNoticeGui:SetAttribute("MediaError", message)
+		end)
+	end
+end
+
+local function clearPilotIntro(ctx: any)
+	local state = ctx.pilotState
+	if state ~= nil then
+		state.active = false
+		if state.inputConn ~= nil then
+			pcall(function()
+				state.inputConn:Disconnect()
+			end)
+			state.inputConn = nil
+		end
+		if state.audio ~= nil then
+			local audio = state.audio
+			pcall(function()
+				audio:Stop()
+			end)
+			pcall(function()
+				audio:Destroy()
+			end)
+			state.audio = nil
+		end
+		state.audioDevice = nil
+		state.audioWire = nil
+		if state.introContainer ~= nil then
+			pcall(function()
+				state.introContainer:Destroy()
+			end)
+			state.introContainer = nil
+		end
+		state.pages = {}
+		state.pageSamples = {}
+	end
+	if ctx.pilotIntroGui ~= nil then
+		pcall(function()
+			ctx.pilotIntroGui:Destroy()
+		end)
+		ctx.pilotIntroGui = nil
+	end
+	setPilotAttr(ctx, "IntroActive", false)
+end
+
+local function clearPilotStage(ctx: any)
+	clearPilotIntro(ctx)
+	local state = ctx.pilotState
+	if state ~= nil and state.warmup ~= nil then
+		pcall(function()
+			state.warmup:Destroy()
+		end)
+		state.warmup = nil
+	end
+	if ctx.pilotNoticeGui ~= nil then
+		pcall(function()
+			ctx.pilotNoticeGui:Destroy()
+		end)
+		ctx.pilotNoticeGui = nil
+	end
+	ctx.pilotState = nil
+end
+
+local function createPilotAudio(state: any, rootPath: string, clip: any): boolean
+	local uri, content = loadPilotAsset(rootPath, clip.audio)
+	state.audioUri = uri
+	state.audioContent = content
+	if uri == nil and content == nil then
+		return false
+	end
+	local ok = pcall(function()
+		local dialogue = Instance.new("AudioPlayer")
+		state.audio = dialogue
+		dialogue.Name = "PilotDialogue"
+		dialogue.Volume = 0.48
+		local assigned = false
+		if content ~= nil then
+			assigned = pcall(function()
+				dialogue.Asset = content
+			end)
+		end
+		if not assigned then
+			if uri ~= nil then
+				local okStr = pcall(function()
+					dialogue.Asset = uri
+				end)
+				if not okStr then
+					error("pilot audio asset assign failed")
+				end
+			else
+				error("pilot audio asset missing")
+			end
+		end
+		local device = Instance.new("AudioDeviceOutput")
+		device.Parent = dialogue
+		local wire = Instance.new("Wire")
+		wire.SourceInstance = dialogue
+		wire.TargetInstance = device
+		wire.Parent = device
+		state.audioDevice = device
+		state.audioWire = wire
+		dialogue.Parent = game:GetService("SoundService")
+		dialogue.Ended:Connect(function()
+			state.ended = true
+		end)
+	end)
+	if not ok then
+		if state.audio ~= nil then
+			local audio = state.audio
+			pcall(function()
+				audio:Destroy()
+			end)
+		end
+		state.audio = nil
+		state.audioDevice = nil
+		state.audioWire = nil
+		return false
+	end
+	return true
+end
+
+local function updatePilotCutsceneFrame(ctx: any, elapsedMs: number)
+	local state = ctx.pilotState
+	if state == nil or state.clip == nil or state.introContainer == nil then
+		return
+	end
+	local clip = state.clip
+	local frame = math.clamp(math.floor(elapsedMs * clip.fps / 1000), 0, clip.frameCount - 1)
+	if frame == state.frame then
+		return
+	end
+	local cells = clip.cols * clip.rows
+	local cell = frame % cells
+	local page = frame // cells + 1
+	local image = state.pages[page]
+	if image == nil then
+		return
+	end
+	image.ImageRectOffset =
+		Vector2.new((cell % clip.cols) * clip.frameSize[1], (cell // clip.cols) * clip.frameSize[2])
+	image.Visible = true
+	if not image.IsLoaded then
+		return
+	end
+	for index, other in pairs(state.pages) do
+		if index ~= page and other ~= nil then
+			other.Visible = false
+		end
+	end
+	state.frame = frame
+	setPilotAttr(ctx, "CutsceneFrame", frame + 1)
+	setPilotAttr(ctx, "CutscenePage", page)
+	local info = type(ctx.introInfo) == "table" and ctx.introInfo or ctx.pilotInfo
+	local report = type(info) == "table" and info.report or nil
+	if type(report) == "table" then
+		report.cutsceneFrame = frame + 1
+		report.cutscenePage = page
+	end
+end
+
+local function preparePilotCutscene(ctx: any): boolean
+	local info = type(ctx.introInfo) == "table" and ctx.introInfo or ctx.pilotInfo
+	if type(info) ~= "table" or type(info.cutscene) ~= "table" then
+		return false
+	end
+	local report = info.report
+	local rootPath = info.rootPath
+	local clip = info.cutscene
+	local localPlayer = game:GetService("Players").LocalPlayer
+	if localPlayer == nil then
+		return false
+	end
+	local playerGui = localPlayer:FindFirstChild("PlayerGui")
+	if playerGui == nil then
+		return false
+	end
+	for _, name in ipairs({ "PFNPilotIntro", "PFNPilotNotice" }) do
+		local old = playerGui:FindFirstChild(name)
+		if old ~= nil then
+			pcall(function()
+				old:Destroy()
+			end)
+		end
+	end
+	local noticeGui = newPilotScreenGui(playerGui, "PFNPilotNotice", 160)
+	ctx.pilotNoticeGui = noticeGui
+	noticeGui:SetAttribute("IntroActive", false)
+	noticeGui:SetAttribute("Finished", false)
+	noticeGui:SetAttribute("Stopped", false)
+	noticeGui:SetAttribute("SongMs", 0)
+	local notice = Instance.new("TextLabel")
+	notice.Name = "MediaStatus"
+	notice.BackgroundColor3 = Color3.fromHex("10151D")
+	notice.BackgroundTransparency = 0
+	notice.BorderSizePixel = 0
+	notice.AnchorPoint = Vector2.new(0.5, 0.5)
+	notice.Position = UDim2.fromScale(0.5, 0.86)
+	notice.Size = UDim2.fromScale(0.8, 0.08)
+	notice.Font = Enum.Font.GothamBold
+	notice.TextColor3 = Color3.fromHex("F3F7FC")
+	notice.Text = ""
+	notice.TextScaled = true
+	notice.TextWrapped = true
+	notice.ZIndex = 1
+	notice.Visible = false
+	local noticeCap = Instance.new("UITextSizeConstraint")
+	noticeCap.MaxTextSize = 18
+	noticeCap.MinTextSize = 8
+	noticeCap.Parent = notice
+	notice.Parent = noticeGui
+	local introGui = newPilotScreenGui(playerGui, "PFNPilotIntro", 150)
+	ctx.pilotIntroGui = introGui
+	local state: any = {
+		info = info,
+		clip = clip,
+		preload = {},
+		failedPreloads = 0,
+		missingSamples = 0,
+		pages = {},
+		pageSamples = {},
+		preloadedPages = 0,
+		notice = notice,
+		introContainer = nil,
+		skipButton = nil,
+		inputConn = nil,
+		audio = nil,
+		audioDevice = nil,
+		audioWire = nil,
+		audioReady = false,
+		ended = false,
+		active = false,
+		frame = -1,
+		skipRequested = false,
+		mediaError = nil,
+		warmup = nil,
+	}
+	ctx.pilotState = state
+	local warmup = Instance.new("Frame")
+	warmup.Name = "Warmup"
+	warmup.BackgroundTransparency = 1
+	warmup.BorderSizePixel = 0
+	warmup.Size = UDim2.fromOffset(3, 3)
+	warmup.Position = UDim2.fromScale(0.5, 0.5)
+	warmup.ZIndex = 1
+	warmup.Parent = noticeGui
+	state.warmup = warmup
+	local introContainer = Instance.new("Frame")
+	introContainer.Name = "PilotIntro"
+	introContainer.BackgroundColor3 = Color3.new(0, 0, 0)
+	introContainer.BorderSizePixel = 0
+	introContainer.Position = UDim2.fromScale(0, 0)
+	introContainer.Size = UDim2.fromScale(1, 1)
+	introContainer.ZIndex = 1
+	introContainer.Visible = false
+	introContainer.Parent = introGui
+	state.introContainer = introContainer
+	for index, rel in ipairs(clip.pages) do
+		local _, content = loadPilotAsset(rootPath, rel)
+		if content ~= nil then
+			local image = Instance.new("ImageLabel")
+			image.Name = "Page" .. tostring(index)
+			image.BackgroundTransparency = 1
+			image.BorderSizePixel = 0
+			image.ImageContent = content
+			image.Position = UDim2.fromScale(0, 0)
+			image.Size = UDim2.fromScale(1, 1)
+			image.ZIndex = 1
+			image.ImageTransparency = 0.98
+			image.Visible = true
+			image.ImageRectSize = Vector2.new(clip.frameSize[1], clip.frameSize[2])
+			image.Parent = warmup
+			state.pages[index] = image
+			table.insert(state.preload, image)
+			table.insert(state.pageSamples, { image = image, sample = image, page = index })
+		end
+	end
+	local skip = Instance.new("TextButton")
+	skip.Name = "Skip"
+	skip.Text = "Skip intro  [X]"
+	skip.Font = Enum.Font.GothamBold
+	skip.TextColor3 = Color3.fromHex("F3F7FC")
+	skip.BackgroundColor3 = Color3.fromHex("10151D")
+	skip.BorderSizePixel = 0
+	skip.TextScaled = true
+	local skipCap = Instance.new("UITextSizeConstraint")
+	skipCap.MaxTextSize = 18
+	skipCap.MinTextSize = 8
+	skipCap.Parent = skip
+	skip.AnchorPoint = Vector2.new(1, 1)
+	skip.Position = UDim2.fromScale(0.98, 0.98)
+	skip.Size = UDim2.fromOffset(170, 36)
+	skip.ZIndex = 2
+	skip.Parent = introContainer
+	skip.Activated:Connect(function()
+		state.skipRequested = true
+	end)
+	state.skipButton = skip
+	createPilotAudio(state, rootPath, clip)
+	local ContentProvider = game:GetService("ContentProvider")
+	local okPreload = true
+	local preloadErr: any = nil
+	if ContentProvider ~= nil and #state.preload > 0 then
+		okPreload, preloadErr = pcall(function()
+			ContentProvider:PreloadAsync(state.preload, function(_, status)
+				if status ~= Enum.AssetFetchStatus.Success then
+					state.failedPreloads += 1
+				end
+			end)
+		end)
+	end
+	local deadline = os.clock() + 5
+	local missing = 0
+	repeat
+		missing = 0
+		if state.warmup ~= nil then
+			for _, sample in ipairs(state.warmup:GetChildren()) do
+				if sample:IsA("ImageLabel") and not sample.IsLoaded then
+					missing += 1
+				end
+			end
+		end
+		if missing == 0 or not ctx.alive then
+			break
+		end
+		if os.clock() >= deadline then
+			break
+		end
+		task.wait(0.03)
+	until false
+	state.missingSamples = missing
+	local preloadedPages = 0
+	for _, entry in ipairs(state.pageSamples) do
+		if entry.sample ~= nil and entry.sample.IsLoaded then
+			preloadedPages += 1
+		end
+	end
+	state.preloadedPages = preloadedPages
+	report.preloadedPages = preloadedPages
+	setPilotAttr(ctx, "PreloadedPages", preloadedPages)
+	report.failedPreloads = state.failedPreloads
+	report.missingSamples = missing
+	for _, image in pairs(state.pages) do
+		image.Visible = false
+		image.ImageTransparency = 0
+		image.Parent = introContainer
+	end
+	if state.warmup ~= nil then
+		pcall(function()
+			state.warmup:Destroy()
+		end)
+		state.warmup = nil
+	end
+	if not okPreload then
+		state.preloadError = tostring(preloadErr)
+		setPilotMediaError(ctx, "Some media could not load. Playback may be incomplete.")
+	end
+	if state.audio ~= nil then
+		local readyBy = os.clock() + 2
+		while not state.audio.IsReady and os.clock() < readyBy and ctx.alive do
+			task.wait(0.03)
+		end
+	end
+	local audioReady = state.audio ~= nil and state.audio.IsReady == true
+	state.audioReady = audioReady
+	report.audioReady = audioReady
+	local introOk = preloadedPages == clip.pagesTotal and audioReady
+	if not introOk then
+		clearPilotIntro(ctx)
+		setPilotMediaError(ctx, "Intro media could not load. Starting the song.")
+		report.introMediaFailed = true
+	else
+		state.introContainer.Visible = true
+		local firstPage = state.pages[1]
+		if firstPage ~= nil then
+			firstPage.Visible = true
+		end
+		if firstPage == nil or not firstPage.IsLoaded then
+			local pageDeadline = os.clock() + 2
+			while (firstPage == nil or not firstPage.IsLoaded) and os.clock() < pageDeadline and ctx.alive do
+				task.wait(0.03)
+			end
+		end
+		if firstPage == nil or not firstPage.IsLoaded then
+			clearPilotIntro(ctx)
+			setPilotMediaError(ctx, "Intro media could not load. Starting the song.")
+			report.introMediaFailed = true
+			introOk = false
+		end
+	end
+	report.introReady = introOk
+	report.active = true
+	report.rootPath = rootPath
+	report.pagesTotal = clip.pagesTotal
+	report.mediaError = state.mediaError
+	report.introActive = false
+	report.cutscene = {
+		fps = clip.fps,
+		durationMs = clip.durationMs,
+		frameCount = clip.frameCount,
+		cols = clip.cols,
+		rows = clip.rows,
+		pages = clip.pagesTotal,
+	}
+	return true
+end
+
+local function runPilotIntro(ctx: any)
+	local state = ctx.pilotState
+	local info = type(ctx.introInfo) == "table" and ctx.introInfo or ctx.pilotInfo
+	local report = type(info) == "table" and info.report or nil
+	if state == nil or state.introContainer == nil or state.audio == nil or state.clip == nil then
+		if type(report) == "table" then
+			report.introActive = false
+		end
+		return
+	end
+	local clip = state.clip
+	state.active = true
+	state.frame = -1
+	state.ended = false
+	state.skipRequested = false
+	state.introContainer.Visible = true
+	setPilotAttr(ctx, "IntroActive", true)
+	if type(report) == "table" then
+		report.introActive = true
+		report.introSkipped = false
+		report.introEnded = false
+	end
+	local inputService = game:GetService("UserInputService")
+	if inputService ~= nil then
+		local okConn, conn = pcall(function()
+			return inputService.InputBegan:Connect(function(input: any)
+				if not state.active or state.skipRequested then
+					return
+				end
+				local key = input.KeyCode
+				if key == Enum.KeyCode.X or key == Enum.KeyCode.ButtonR2 then
+					state.skipRequested = true
+				end
+			end)
+		end)
+		if okConn then
+			state.inputConn = conn
+		end
+	end
+	local okPlay, playErr = pcall(function()
+		state.audio.TimePosition = 0
+		state.audio:Play()
+	end)
+	if not okPlay then
+		state.active = false
+		clearPilotIntro(ctx)
+		setPilotMediaError(ctx, "Intro media could not load. Starting the song.")
+		if type(report) == "table" then
+			report.introActive = false
+			report.introMediaFailed = true
+			report.introError = tostring(playErr)
+		end
+		return
+	end
+	updatePilotCutsceneFrame(ctx, 0)
+	local started = os.clock()
+	local elapsedMs = 0
+	while state.active and ctx.alive do
+		local okTime, timePos = pcall(function()
+			return state.audio.TimePosition
+		end)
+		if okTime and type(timePos) == "number" then
+			elapsedMs = math.max(0, timePos * 1000)
+		end
+		local ended = state.ended
+			or elapsedMs >= clip.durationMs
+			or math.floor(elapsedMs * clip.fps / 1000) >= clip.frameCount
+		if ended then
+			local finalMs = math.max(elapsedMs, clip.durationMs)
+			updatePilotCutsceneFrame(ctx, finalMs)
+			elapsedMs = finalMs
+			break
+		end
+		updatePilotCutsceneFrame(ctx, elapsedMs)
+		if state.skipRequested then
+			break
+		end
+		if os.clock() - started > clip.durationMs / 1000 + 5 then
+			updatePilotCutsceneFrame(ctx, clip.durationMs)
+			elapsedMs = clip.durationMs
+			break
+		end
+		task.wait(0.02)
+	end
+	local skipped = state.skipRequested == true
+	state.active = false
+	setPilotAttr(ctx, "IntroActive", false)
+	if type(report) == "table" then
+		report.introActive = false
+		report.introSkipped = skipped
+		report.introEnded = not skipped
+		report.introMs = math.floor(elapsedMs)
+	end
+	clearPilotIntro(ctx)
+end
+
+local function clearSpriteStage(ctx: any)
+	if ctx.spriteConnection ~= nil then
+		ctx.spriteConnection:Disconnect()
+		ctx.spriteConnection = nil
+	end
+	if ctx.spriteGui ~= nil then
+		pcall(function()
+			ctx.spriteGui:Destroy()
+		end)
+		ctx.spriteGui = nil
+	end
+	ctx.spriteImages = nil
+	ctx.spriteActors = nil
+end
+
+local function playSpriteAnimation(ctx: any, side: string, name: string, holdMs: number?): boolean
+	local applied = false
+	for _, actor in ipairs(ctx.spriteActors or {}) do
+		if actor.side == side then
+			local animation = actor.entry.animations[name]
+			if animation ~= nil then
+				actor.name = name
+				actor.started = math.max(0, nowMs(ctx))
+				actor.holdUntil = actor.started + (holdMs or 0)
+				applied = true
+			end
+		end
+	end
+	return applied
+end
+
+local function spriteAnimationName(note: any, adapters: any): string?
+	if note.playAnim == false or note.shouldBeHitted == false or note.hitCausesMiss == true then
+		return nil
+	end
+	local direction = note.forcedAnim or note.dir
+	if type(adapters) == "table" and type(adapters.convertNoteAnimToBase) == "function" then
+		local ok, converted = pcall(adapters.convertNoteAnimToBase, direction)
+		if ok and type(converted) == "string" then
+			direction = converted
+		end
+	end
+	local normalized = string.lower(tostring(direction or "")):gsub("^sing", "")
+	local names = { left = "singLEFT", down = "singDOWN", up = "singUP", right = "singRIGHT" }
+	return names[normalized]
+end
+
+local function syncSpriteStage(ctx: any, ms: number)
+	for _, actor in ipairs(ctx.spriteActors or {}) do
+		local animations = actor.entry.animations
+		local idle = "idle" .. (actor.idleSuffix or "")
+		if animations[idle] == nil then idle = "idle" end
+		local animation = animations[actor.name] or animations[idle]
+		if animation == nil or #animation.frames == 0 then continue end
+		local elapsed = math.max(0, ms - actor.started)
+		local fps = tonumber(animation.fps) or 24
+		local count = #animation.frames
+		local index = math.floor(elapsed * fps / 1000)
+		if not animation.loop and fps > 0 and index >= count and ms >= actor.holdUntil and actor.name ~= idle then
+			actor.name, actor.started = idle, ms
+			animation = animations[idle] or animation
+			count, index = #animation.frames, 0
+		end
+		if animation.loop then index %= count else index = math.min(index, count - 1) end
+		local frame = actor.entry.frames[animation.frames[index + 1]]
+		if frame ~= nil then
+			for pageIndex, page in ipairs(actor.pages) do
+				page.Visible = pageIndex == frame.page
+				if page.Visible then
+					local rect = frame.rect
+					page.ImageRectOffset = Vector2.new(rect[1], rect[2])
+					page.ImageRectSize = Vector2.new(rect[3], rect[4])
+				end
+			end
+			actor.root:SetAttribute("Animation", actor.name)
+			actor.root:SetAttribute("AnimationFrame", index + 1)
+			actor.root:SetAttribute("SpritePage", frame.page)
+		end
+	end
+end
+
+local function createSpriteStage(ctx: any): boolean
+	clearSpriteStage(ctx)
+	local presentation = ctx.presentation
+	if type(presentation) ~= "table" or rawget(presentation, "mode") ~= "sprite-black" then
+		return false
+	end
+	local localPlayer = game:GetService("Players").LocalPlayer
+	local playerGui = localPlayer ~= nil and localPlayer:FindFirstChild("PlayerGui") or nil
+	if playerGui == nil then
+		return false
+	end
+	local existing = playerGui:FindFirstChild("PFNSpriteStage")
+	if existing ~= nil then
+		existing:Destroy()
+	end
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "PFNSpriteStage"
+	ctx.spriteGui = gui
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = -1
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.Parent = playerGui
+	-- Separate full-viewport black backdrop from the 16:9 sprite canvas so
+	-- other aspect ratios stay black edge to edge and the sprite stays centered.
+	local background = Instance.new("Frame")
+	background.Name = "Black"
+	background.Position = UDim2.fromScale(0, 0)
+	background.Size = UDim2.fromScale(1, 1)
+	background.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	background.BackgroundTransparency = 0
+	background.BorderSizePixel = 0
+	background.ZIndex = 1
+	background.Parent = gui
+	local root = Instance.new("Frame")
+	root.Name = "SpriteCanvas"
+	root.AnchorPoint = Vector2.new(0.5, 0.5)
+	root.Position = UDim2.fromScale(0.5, 0.5)
+	root.Size = UDim2.fromOffset(1280, 720)
+	root.BackgroundTransparency = 1
+	root.BorderSizePixel = 0
+	root.ZIndex = 2
+	root.Parent = gui
+	local camera = workspace.CurrentCamera
+	local viewport = camera ~= nil and camera.ViewportSize or Vector2.new(1280, 720)
+	local scale = math.min(viewport.X / 1280, viewport.Y / 720)
+	if scale <= 0 then
+		scale = 1
+	end
+	local uiScale = Instance.new("UIScale")
+	uiScale.Scale = scale
+	uiScale.Parent = root
+	bindCanvas(ctx, root)
+	local images: { any } = {}
+	local actors: { any } = {}
+	local preload: { any } = {}
+	local rawSprites = rawget(presentation, "sprites")
+	if type(rawSprites) == "table" then
+		for _, entry in ipairs(rawSprites) do
+			if type(entry) == "table" then
+				local content = loadLocalContent(ctx.basePath, rawget(entry, "path"))
+				if content ~= nil then
+					local width = tonumber(rawget(entry, "width")) or 1
+					local height = tonumber(rawget(entry, "height")) or 1
+					if width <= 0 or height <= 0 then
+						width, height = 1, 1
+					end
+					local heightFraction = math.clamp(tonumber(rawget(entry, "heightFraction")) or 0.62, 0.1, 1)
+					local targetHeight = heightFraction * 720
+					local targetWidth = targetHeight * (width / height)
+					local x = tonumber(rawget(entry, "x")) or 0.5
+					local y = tonumber(rawget(entry, "y")) or 0.5
+					local image = Instance.new("ImageLabel")
+					image.Name = "Sprite"
+					image.BackgroundTransparency = 1
+					image.BorderSizePixel = 0
+					image.ImageContent = content
+					image.ImageTransparency = 1 - math.clamp(tonumber(rawget(entry, "opacity")) or 1, 0, 1)
+					image.AnchorPoint = Vector2.new(0.5, 0.5)
+					image.Position = UDim2.fromOffset(x * 1280, y * 720)
+					image.Size = UDim2.fromOffset(targetWidth, targetHeight)
+					image.ScaleType = Enum.ScaleType.Fit
+					image.ZIndex = 2
+					image.Parent = root
+					if type(entry.pages) == "table" and type(entry.animations) == "table" and type(entry.frames) == "table" then
+						local actorRoot = Instance.new("Frame")
+						actorRoot.Name = tostring(entry.character or "Actor")
+						actorRoot.BackgroundTransparency = 1
+						actorRoot.AnchorPoint = image.AnchorPoint
+						actorRoot.Position = image.Position
+						actorRoot.Size = image.Size
+						actorRoot.Parent = root
+						local pages = {}
+						for _, rel in ipairs(entry.pages) do
+							local pageContent = loadLocalContent(ctx.basePath, rel)
+							if pageContent == nil then error("Sprite page unavailable: " .. tostring(rel)) end
+							local page = image:Clone()
+							page.Name = "Page" .. tostring(#pages + 1)
+							page.AnchorPoint = Vector2.zero
+							page.Position = UDim2.fromScale(0, 0)
+							page.Size = UDim2.fromScale(1, 1)
+							page.ImageContent = pageContent
+							page.ImageTransparency = 0.98
+							page.Visible = false
+							page.Parent = actorRoot
+							table.insert(pages, page)
+							table.insert(images, page)
+							table.insert(preload, page)
+						end
+						image:Destroy()
+						table.insert(actors, {entry = entry, root = actorRoot, pages = pages, side = entry.side or "R",
+							name = "idle", started = 0, holdUntil = 0, idleSuffix = ""})
+					else
+						table.insert(images, image)
+						table.insert(preload, image)
+					end
+				end
+			end
+		end
+	end
+	ctx.spriteGui = gui
+	ctx.spriteImages = images
+	ctx.spriteActors = actors
+	local warmup = Instance.new("Frame")
+	warmup.Name = "SpriteWarmup"
+	warmup.BackgroundTransparency = 1
+	warmup.BorderSizePixel = 0
+	warmup.Position = UDim2.fromScale(0.5, 0.5)
+	warmup.Size = UDim2.fromOffset(3, 3)
+	warmup.Parent = gui
+	local samples = {}
+	for _, image in ipairs(images) do
+		local sample = image:Clone()
+		sample.Name = "SpriteSample"
+		sample.AnchorPoint = Vector2.zero
+		sample.Position = UDim2.fromScale(0, 0)
+		sample.Size = UDim2.fromScale(1, 1)
+		sample.ImageTransparency = 0.98
+		sample.Visible = true
+		sample.Parent = warmup
+		table.insert(samples, sample)
+		table.insert(preload, sample)
+	end
+	local preloaded = 0
+	if #preload > 0 then
+		local contentProvider = game:GetService("ContentProvider")
+		if contentProvider ~= nil then
+			pcall(function()
+				contentProvider:PreloadAsync(preload)
+			end)
+		end
+		local deadline = os.clock() + 4
+		repeat
+			local missing = 0
+			for _, sample in ipairs(samples) do
+				if sample.Parent ~= nil and not sample.IsLoaded then
+					missing += 1
+				end
+			end
+			if missing == 0 or not ctx.alive or os.clock() >= deadline then
+				break
+			end
+			task.wait(0.03)
+		until false
+		for _, sample in ipairs(samples) do
+			if sample.IsLoaded then
+				preloaded += 1
+			end
+		end
+	end
+	warmup:Destroy()
+	for _, image in ipairs(images) do image.ImageTransparency = 0 end
+	syncSpriteStage(ctx, 0)
+	ctx.spriteConnection = game:GetService("RunService").Heartbeat:Connect(function()
+		if ctx.alive and activeCtx == ctx then syncSpriteStage(ctx, nowMs(ctx)) end
+	end)
+	gui:SetAttribute("SpriteCount", #images)
+	gui:SetAttribute("Background", tostring(rawget(presentation, "background") or "#000000"))
+	ctx.rep.presentation = {
+		mode = "sprite-black",
+		sprites = #images,
+		preloaded = preloaded,
+		animatedActors = #actors,
+		gui = gui.Name,
+	}
+	return #images > 0
+end
+
+local function gameplayValue(rows: any, ms: number, fallback: any): any
+	local value = fallback
+	for _, row in ipairs(rows or {}) do
+		if row[1] > ms then break end
+		value = row
+	end
+	return value
+end
+
+local function showCustardFeedback(ctx: any)
+	local custard = ctx.gameplay.custard
+	if custard == nil then return end
+	local root = getEventCanvas(ctx)
+	if root == nil then return end
+	local label = ctx.custardMessage
+	if label == nil or label.Parent == nil then
+		label = Instance.new("TextLabel")
+		label.Name = "CustardCount"
+		label.BackgroundTransparency = 1
+		label.BorderSizePixel = 0
+		label.Position = UDim2.fromOffset(320, 600)
+		label.Size = UDim2.fromOffset(600, 60)
+		label.Font = Enum.Font.Arial
+		label.TextSize = 28
+		label.TextColor3 = Color3.new(1, 1, 1)
+		label.TextStrokeColor3 = Color3.new(0, 0, 0)
+		label.TextStrokeTransparency = 0
+		label.TextXAlignment = Enum.TextXAlignment.Center
+		label.TextYAlignment = Enum.TextYAlignment.Center
+		label.ZIndex = 20
+		label.Parent = root
+		ctx.custardMessage = label
+	end
+	label.Text = `a player has collected {ctx.collected}/{custard.goal} custards`
+	label.TextTransparency = 0
+	label.TextStrokeTransparency = 0
+	label.Visible = true
+	ctx.custardFeedbackToken = (ctx.custardFeedbackToken or 0) + 1
+	local token = ctx.custardFeedbackToken
+	task.delay(2, function()
+		if ctx.alive and ctx.custardMessage == label and ctx.custardFeedbackToken == token then
+			label.TextTransparency = 1
+			label.TextStrokeTransparency = 1
+		end
+	end)
+end
+
+local function syncGameplay(ctx: any, ms: number)
+	if ms < 0 then return end
+	local rules = ctx.gameplay
+	if next(rules) == nil then return end
+	local globals = ctx.refs.globals
+	local stats = globals.getHealthStats()
+	for index, time in ipairs(rules.resetHealth or {}) do
+		if ms >= time and not ctx.healthResets[index] then
+			globals.setHealth(1)
+			ctx.healthResets[index] = true
+		end
+	end
+	local custard = rules.custard
+	if custard ~= nil and ms >= custard.ending and ctx.ending == nil then
+		ctx.ending = if ctx.collected == custard.goal then "good" else "bad"
+		if ctx.ending == "bad" then globals.setHealth(0.01) end
+		ctx.rep.gameplay.ending = ctx.ending
+	end
+end
+
+local function restoreGameplayHealth(ctx: any)
+	for note, previous in pairs(ctx.pendingGains or {}) do
+		note.hitHealth = previous
+		ctx.pendingGains[note] = nil
+	end
+	local override = ctx.nativeDrainOverride
+	if override ~= nil then
+		override.stats.allowHealthDrain = override.before
+		ctx.nativeDrainOverride = nil
+	end
+end
+
+local StageCallbacks: any = {}
+
+local function attachGameplayCallbacks(ctx: any): boolean
+	local globals = ctx.refs.globals
+	local pack = nil
+	for _, candidate in ipairs(upvalueValues(globals.goodHit)) do
+		if type(candidate) == "table" and type(rawget(candidate, "_calls")) == "table"
+			and type(rawget(candidate, "_registeredFuncs")) == "table" and type(candidate.add) == "function" then
+			pack = candidate
+			break
+		end
+	end
+	if pack == nil then return false end
+	if type(ctx.gameplay.drain) == "table" and #ctx.gameplay.drain > 0 then
+		local stats = globals.getHealthStats()
+		ctx.nativeDrainOverride = { stats = stats, before = stats.allowHealthDrain }
+		stats.allowHealthDrain = false
+	end
+	local function animate(note: any)
+		local name = spriteAnimationName(note, globals.Adapters or ctx.refs.modules.Adapters)
+		if name == nil then return end
+		local conductor = ctx.refs.modules.Conductor
+		local bpm = tonumber(conductor.BPM) or tonumber(ctx.bpm) or 100
+		local side = note.charSide or note.side or ctx.soloSide
+		local singDuration = 4
+		for _, actor in ipairs(ctx.spriteActors or {}) do
+			if actor.side == side then
+				singDuration = tonumber(actor.entry.singDuration) or singDuration
+				break
+			end
+		end
+		playSpriteAnimation(ctx, side, name, singDuration * 15000 / bpm)
+	end
+	local callbacks = {
+		onBeatHit = function(beat: number)
+			if ctx.alive and ctx.stageCallbacks ~= nil then StageCallbacks.beat(ctx, beat) end
+		end,
+		onUpdatePost = function()
+			if ctx.alive and ctx.stageCallbacks ~= nil then StageCallbacks.sync(ctx, nowMs(ctx)) end
+		end,
+		onPlayerNoteHit = function(note: any)
+			if not ctx.alive then return end
+			local successfulHit = note.shouldBeHitted ~= false and note.hitCausesMiss ~= true
+			if successfulHit then
+				animate(note)
+				local limit = gameplayValue(ctx.gameplay.gainLimit, nowMs(ctx), nil)
+				local stats = globals.getHealthStats()
+				if limit ~= nil and stats.currentHealth > limit[2] and type(note.hitHealth) == "number" then
+					ctx.pendingGains[note] = note.hitHealth
+					note.hitHealth = 0
+					task.defer(function()
+						local previous = ctx.pendingGains[note]
+						if previous ~= nil then
+							note.hitHealth = previous
+							ctx.pendingGains[note] = nil
+						end
+					end)
+				end
+			end
+			local custard = ctx.gameplay.custard
+			local rawData = note.rawData
+			if successfulHit and custard ~= nil and type(rawData) == "table" and rawData[4] == "CustardNote"
+				and not note.sustainNote and ctx.ending == nil and nowMs(ctx) < custard.ending then
+				local rawLane = tonumber(rawData[2])
+				local key = rawLane and (tostring(note.strumTime) .. ":" .. tostring(rawLane % 4)) or ""
+				if ctx.custardNotes[key] and not ctx.custardTaken[key] then
+					ctx.custardTaken[key] = true
+					ctx.collected += 1
+					local stats = globals.getHealthStats()
+					globals.setHealth(math.min(2, stats.currentHealth + custard.heal))
+					ctx.rep.gameplay.collected = ctx.collected
+					showCustardFeedback(ctx)
+				end
+			end
+		end,
+		onPlayerNoteHitPost = function(note: any)
+			local previous = ctx.pendingGains[note]
+			if previous ~= nil then
+				note.hitHealth = previous
+				ctx.pendingGains[note] = nil
+			end
+		end,
+		onOpponentNoteHit = function(note: any)
+			if not ctx.alive then return end
+			animate(note)
+			if ctx.gameplay.drain ~= nil and note.playAnim ~= false then
+				local drain = gameplayValue(ctx.gameplay.drain, nowMs(ctx), nil)
+				local stats = globals.getHealthStats()
+				if drain ~= nil and stats.currentHealth > drain[3] then
+					globals.setHealth(math.max(drain[3], stats.currentHealth - drain[2]))
+				end
+			end
+		end,
+	}
+	pack:add(callbacks)
+	ctx.gameplayPack, ctx.gameplayCallbacks = pack, callbacks
+	local spaceHeal = tonumber(ctx.gameplay.spaceHeal)
+	if spaceHeal ~= nil and spaceHeal > 0 then
+		ctx.gameplayInputConnection = game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+			if processed or not ctx.alive or ctx.phase ~= "playing" or input.KeyCode ~= Enum.KeyCode.Space then
+				return
+			end
+			local stats = globals.getHealthStats()
+			local maxHealth = tonumber(stats.maxHealth) or 2
+			globals.setHealth(math.min(maxHealth, stats.currentHealth + spaceHeal))
+			ctx.rep.gameplay.spaceHeals = (ctx.rep.gameplay.spaceHeals or 0) + 1
+		end)
+	end
+	return true
+end
+
+local function psychCharacterSide(value: any): string
+	local target = tostring(value or ""):lower()
+	if target == "gf" or target == "girlfriend" or target == "2" then return "GF" end
+	return if target == "dad" or target == "opponent" or target == "1" then "L" else "R"
+end
+
+local function effectCharacters(ctx: any, side: string): { any }
+	local globals = ctx.refs.globals
+	if side == "GF" then return if globals.GFCharacter ~= nil then {globals.GFCharacter} else {} end
+	local getCharacters = rawget(globals, "getCharacters")
+	return if type(getCharacters) == "function" then getCharacters(side) or {} else {}
+end
+
+local function setImportedIdle(ctx: any, target: any, suffix: any): boolean
+	local side = psychCharacterSide(target)
+	local idleSuffix = tostring(suffix or "")
+	local applied = false
+	if ctx.spriteOnly then
+		for _, actor in ipairs(ctx.spriteActors or {}) do
+			if actor.side == side and actor.entry.animations["idle" .. idleSuffix] ~= nil then
+				actor.idleSuffix = idleSuffix
+				playSpriteAnimation(ctx, side, "idle" .. idleSuffix, 0)
+				applied = true
+			end
+		end
+	else
+		ctx.idleChanges = ctx.idleChanges or {}
+		for _, actor in pairs(effectCharacters(ctx, side)) do
+			local saved = ctx.idleChanges[actor]
+			local base = if saved then saved.before else actor.idleName or "Idle"
+			local name = base .. idleSuffix
+			if type(actor.animations) == "table" and actor.animations[name] ~= nil then
+				if saved == nil then saved = {before = actor.idleName}; ctx.idleChanges[actor] = saved end
+				saved.applied = name
+				actor.idleName = name
+				applied = true
+			end
+		end
+	end
+	return applied
+end
+
+local function captureCharacterTrail(ctx: any, actor: any, side: string, ms: number)
+	local okRig, rig = pcall(function() return actor:GetActiveCharacter() end)
+	if not okRig or typeof(rig) ~= "Instance" then return end
+	local ghost = Instance.new("Model")
+	ghost.Name = "Afterimage"
+	local parts = {}
+	local tint = if side == "L" then Color3.fromRGB(0, 0, 139) else Color3.fromRGB(0, 247, 255)
+	for _, part in ipairs(rig:GetDescendants()) do
+		if part:IsA("BasePart") and part.Transparency < 1 and #parts < 64 then
+			local archivable = part.Archivable
+			local ok, clone = pcall(function()
+				part.Archivable = true
+				return part:Clone()
+			end)
+			part.Archivable = archivable
+			if ok and clone ~= nil then
+				-- Only geometry and surface art belong in a frozen afterimage.
+				for _, child in ipairs(clone:GetDescendants()) do
+					if not (child:IsA("DataModelMesh") or child:IsA("SurfaceAppearance")
+						or child:IsA("Decal") or child:IsA("Texture")) then child:Destroy() end
+				end
+				local objects = clone:GetDescendants()
+				table.insert(objects, clone)
+				for _, object in ipairs(objects) do
+					for _, tag in ipairs(object:GetTags()) do object:RemoveTag(tag) end
+				end
+				clone.Anchored = true
+				clone.CanCollide = false
+				clone.CanTouch = false
+				clone.CanQuery = false
+				clone.CastShadow = false
+				clone.Color = tint
+				clone.CFrame = part.CFrame
+				clone.Transparency = 1 - (1 - part.Transparency) * 0.6
+				clone.Parent = ghost
+				table.insert(parts, {obj = clone, alpha = 1 - part.Transparency})
+			end
+		end
+	end
+	if #parts == 0 then ghost:Destroy(); return end
+	if ctx.trailFolder == nil then
+		ctx.trailFolder = Instance.new("Folder")
+		ctx.trailFolder.Name = "PFNCharacterTrails"
+		ctx.trailFolder.Parent = ctx.stageFolder or workspace
+	end
+	ghost.Parent = ctx.trailFolder
+	ctx.trailFrames = ctx.trailFrames or {}
+	table.insert(ctx.trailFrames, {obj = ghost, parts = parts, time = ms})
+end
+
+local function syncCharacterEffects(ctx: any, ms: number)
+	if ctx.beatIdle then
+		local conductor = ctx.refs.modules.Conductor
+		local beat = conductor and conductor.Beat
+		if type(beat) == "number" and beat ~= ctx.lastIdleBeat then
+			ctx.lastIdleBeat = beat
+			for _, side in ipairs({"L", "R"}) do
+				for _, actor in pairs(effectCharacters(ctx, side)) do
+					local idle, action = actor.prevIdle, actor.recentTrack
+					if idle ~= nil and idle.IsPlaying and (action == nil or not action.IsPlaying) then
+						actor:Dance()
+					end
+				end
+			end
+		end
+	end
+	local frames = ctx.trailFrames or {}
+	for index = #frames, 1, -1 do
+		local frame = frames[index]
+		local age = math.floor((ms - frame.time) / 50)
+		if age >= 5 or age < 0 then
+			frame.obj:Destroy()
+			table.remove(frames, index)
+		else
+			for _, part in ipairs(frame.parts) do part.obj.Transparency = 1 - part.alpha * (0.6 - age * 0.15) end
+		end
+	end
+	if ctx.trailSides ~= nil and (ctx.lastTrailMs == nil or ms < ctx.lastTrailMs or ms - ctx.lastTrailMs >= 50) then
+		ctx.lastTrailMs = ms
+		for side, enabled in pairs(ctx.trailSides) do
+			if enabled then
+				for _, actor in pairs(effectCharacters(ctx, side)) do captureCharacterTrail(ctx, actor, side, ms) end
+			end
+		end
+	end
+end
+
+local function restoreCharacterEffects(ctx: any)
+	for actor, saved in pairs(ctx.idleChanges or {}) do
+		if actor.idleName == saved.applied then actor.idleName = saved.before end
+	end
+	ctx.idleChanges = nil
+	ctx.beatIdle = false
+	ctx.trailSides = nil
+	ctx.trailFrames = nil
+	if ctx.trailFolder ~= nil then ctx.trailFolder:Destroy(); ctx.trailFolder = nil end
+end
+
+function StageCallbacks.pose(ctx: any, index: number, x: number, y: number, top: number)
+	local head = ctx.stageCallbacks.heads[index]
+	head.x, head.y, head.top = x, y, top
+	head.gui.Size = UDim2.fromScale(239 * 0.02 * x, 286 * 0.02 * y)
+	head.gui.StudsOffsetWorldSpace = Vector3.new(0, -(top - 301) * 0.02, 0)
+end
+
+function StageCallbacks.beat(ctx: any, beat: number)
+	local state = ctx.stageCallbacks
+	if nowMs(ctx) < 0 or state.mode == 4 then return end
+	state.tick = math.floor(nowMs(ctx) / 80)
+	if state.mode == 1 then state.cycle = (state.cycle + 1) % 8
+	elseif state.mode == 2 or state.mode == 3 then state.cycle = (state.cycle + 1) % 2 end
+	for index = 1, #state.heads do
+		if state.mode == 1 then
+			local chosen = index - 1 == state.cycle
+			StageCallbacks.pose(ctx, index, if chosen then 0.70 else 0.81,
+				if chosen then 0.9 else 0.79, if chosen then 288 else 302)
+		else
+			local chosen = (state.mode == 2 and (index - 1) % 2 == state.cycle)
+				or (state.mode == 3 and state.cycle % 2 == 0)
+			StageCallbacks.pose(ctx, index, if chosen then 0.75 else 0.85,
+				if chosen then 0.85 else 0.75, if chosen then 293 else 309)
+		end
+	end
+	state.root:SetAttribute("Beat", beat)
+	state.report.beats = (state.report.beats or 0) + 1
+end
+
+function StageCallbacks.restoreActors(state: any)
+	for _, saved in ipairs(state.actors or {}) do
+		pcall(function() saved.actor:SetPosition(saved.position); saved.actor:Dance() end)
+	end
+	state.actors = nil
+end
+
+function StageCallbacks.sync(ctx: any, ms: number)
+	local state = ctx.stageCallbacks
+	if ms < 0 then return end
+	local tick = math.floor(ms / 80)
+	local ticks = math.max(0, tick - state.tick)
+	if ticks > 0 then
+		local remaining = 0.5 ^ ticks
+		for index, head in ipairs(state.heads) do
+			StageCallbacks.pose(ctx, index, 0.8 + (head.x - 0.8) * remaining,
+				0.8 + (head.y - 0.8) * remaining, 301 + (head.top - 301) * remaining)
+		end
+		state.tick = tick
+	end
+	if state.shot ~= nil then
+		local elapsed = ms - state.shot
+		local frame = math.floor(elapsed * 24 / 1000) + 1
+		state.root:SetAttribute("BurstFrame", frame)
+		for _, page in ipairs(state.pages) do page.Visible = false end
+		local definition = state.definition.burst
+		local sequence = definition.animations.boom.frames
+		if frame >= 1 and frame <= #sequence then
+			local cell = definition.frames[sequence[frame]]
+			local page = state.pages[cell.page]
+			page.ImageRectOffset = Vector2.new(cell.rect[1], cell.rect[2])
+			page.ImageRectSize = Vector2.new(cell.rect[3], cell.rect[4])
+			page.Visible = true
+		end
+		if elapsed >= 400 and state.actors ~= nil then
+			local progress = math.clamp((elapsed - 400) / 1000, 0, 1)
+			for _, saved in ipairs(state.actors) do
+				saved.actor:SetPosition(saved.position + state.left * (7 * (1 - progress)))
+			end
+			state.report.returnProgress = progress
+			if progress == 1 then StageCallbacks.restoreActors(state) end
+		end
+		if elapsed >= 1400 then state.shot = nil end
+	end
+end
+
+function StageCallbacks.call(ctx: any, params: any): boolean
+	local state = ctx.stageCallbacks
+	if state == nil or type(params) ~= "table" then return false end
+	local name, argument = params[1], params[2]
+	if name == "beatSwitch" and type(argument) == "string"
+		and table.find({"0", "1", "2", "3", "4"}, argument) ~= nil then
+		state.mode, state.cycle = tonumber(argument), 0
+		state.root:SetAttribute("Mode", state.mode)
+		state.report.mode = state.mode
+		state.report.switches += 1
+		return true
+	elseif name == "tankShoot" and argument == "" then
+		StageCallbacks.restoreActors(state)
+		state.shot = nowMs(ctx)
+		state.actors = {}
+		for _, actor in pairs(effectCharacters(ctx, "L")) do
+			local position = actor.currentPos or actor.startPos
+			if typeof(position) == "CFrame" and type(actor.SetPosition) == "function" then
+				table.insert(state.actors, {actor = actor, position = position})
+			end
+		end
+		state.report.shots += 1
+		state.root:SetAttribute("Shots", state.report.shots)
+		return true
+	end
+	return false
+end
+
+function StageCallbacks.create(ctx: any)
+	local definition = ctx.stageSceneInfo.callbacks
+	if type(definition) ~= "table" or definition.kind ~= "firebrand"
+		or definition.sourceSha256 ~= "801d1675de4e616bd5296b8765798bb98395177f7e1f57a99517af6080b64c5b"
+		or ctx.stageModel == nil then return end
+	assert(type(definition.heads) == "table" and #definition.heads == 8, "invalid crowd assets")
+	local floor = ctx.stageModel:FindFirstChild("Floor", true)
+	assert(floor and floor:IsA("BasePart"), "stage floor unavailable")
+	local root = Instance.new("Folder")
+	root.Name = "PFNStageCallbacks"
+	root.Parent = ctx.stageModel
+	local state = {definition = definition, root = root, heads = {}, pages = {},
+		mode = 0, cycle = 0, tick = 0, left = -floor.CFrame.RightVector,
+		report = {kind = "firebrand", switches = 0, shots = 0, mode = 0,
+			characterAnimation = "original tank die/walk clips unavailable on avatar rigs"}}
+	ctx.stageCallbacks = state
+	ctx.rep.stageCallbacks = state.report
+	root:SetAttribute("Mode", 0)
+	local preload = {}
+	local function billboard(name: string, x: number, y: number, z: number, width: number, height: number): any
+		local anchor = Instance.new("Part")
+		anchor.Name = name
+		anchor.Size = Vector3.new(0.1, 0.1, 0.1)
+		anchor.Anchored, anchor.CanCollide, anchor.CanTouch, anchor.CanQuery = true, false, false, false
+		anchor.Transparency = 1
+		anchor.CFrame = floor.CFrame * CFrame.new(x, floor.Size.Y / 2 + y, z)
+		anchor.Parent = root
+		local gui = Instance.new("BillboardGui")
+		gui.Name = name
+		gui.Size = UDim2.fromScale(width, height)
+		gui.AlwaysOnTop = false
+		gui.LightInfluence = 0
+		gui.Adornee = anchor
+		gui.Parent = anchor
+		return gui
+	end
+	local function image(parent: any, path: string): any
+		local uri = loadLocalContent(ctx.basePath, path)
+		assert(uri, "stage callback image unavailable: " .. tostring(path))
+		local obj = Instance.new("ImageLabel")
+		obj.Name = "Art"
+		obj.BackgroundTransparency = 1
+		obj.Size = UDim2.fromScale(1, 1)
+		obj.ImageContent = uri
+		obj.Parent = parent
+		table.insert(preload, obj)
+		return obj
+	end
+	for index, path in ipairs(definition.heads) do
+		local gui = billboard("Crowd" .. index, (index - 1) * 3.6 - 12.6, 4.5, -6, 3.824, 4.576)
+		image(gui, path)
+		state.heads[index] = {gui = gui, x = 0.8, y = 0.8, top = 301}
+	end
+	local burst = billboard("TankBurst", -6, 6, 0, 15.84, 17.08)
+	for _, path in ipairs(definition.burst.pages) do
+		local obj = image(burst, path)
+		obj.Visible = false
+		table.insert(state.pages, obj)
+	end
+	local warmup = billboard("Warmup", 0, 2, 1, 0.03, 0.03)
+	local samples = {}
+	local homes = {}
+	for _, obj in ipairs(preload) do
+		table.insert(homes, {obj = obj, parent = obj.Parent, visible = obj.Visible})
+		obj.Visible = true
+		obj.Parent = warmup
+		table.insert(samples, obj)
+	end
+	pcall(function() game:GetService("ContentProvider"):PreloadAsync(samples) end)
+	local deadline = os.clock() + 4
+	local ready = 0
+	repeat
+		ready = 0
+		for _, sample in ipairs(samples) do if sample.IsLoaded then ready += 1 end end
+		if ready == #samples or not ctx.alive then break end
+		task.wait(0.05)
+	until os.clock() >= deadline
+	for _, saved in ipairs(homes) do
+		saved.obj.Visible = saved.visible
+		saved.obj.Parent = saved.parent
+	end
+	warmup.Parent:Destroy()
+	state.report.images, state.report.imagesPreloaded = #samples, ready
+	root:SetAttribute("ImagesPreloaded", ready)
+	root:SetAttribute("Images", #samples)
+end
+
+function StageCallbacks.clear(ctx: any)
+	local state = ctx.stageCallbacks
+	if state == nil then return end
+	StageCallbacks.restoreActors(state)
+	state.root:Destroy()
+	ctx.stageCallbacks = nil
+end
+
 local function presentCustomStage(ctx: any): boolean
 	local rep = ctx.rep
 	local info = ctx.stageSceneInfo
@@ -2152,77 +4863,17 @@ local function presentCustomStage(ctx: any): boolean
 		rep.stageScene = { present = false, err = "no-scene-info" }
 		return false
 	end
-	if info.mapName == nil then
-		rep.stageScene = { present = false, err = info.mapErr or "no-map", cuesTotal = #info.cues }
-		return false
-	end
-	local clone: any = nil
-	local ok, err = xpcall(function()
-		local built, buildErr = buildStageModel(ctx, info.mapName)
-		if built == nil then
-			error(buildErr or ("stage model unavailable: " .. info.mapName))
-		end
-		clone = built
-		local stage = ctx.soloStage
-		ctx.stageModel = clone
-		ctx.stageMapName = info.mapName
-		ctx.stageBgChanges = {}
-		ctx.stageGuiChanges = {}
-		local internals = stage:FindFirstChild("Internals")
-		if internals ~= nil then
-			for _, name in ipairs({ "Speaker", "Speaker_Outline", "Bolts" }) do
-				local mesh = internals:FindFirstChild(name)
-				if mesh ~= nil and mesh:IsA("BasePart") then
-					table.insert(ctx.stageBgChanges, { obj = mesh, before = mesh.Transparency })
-					mesh.Transparency = 1
-				end
-			end
-			-- The hologram screen (with the lobby board) would float in the
-			-- middle of the custom room; hide it for the run and restore after.
-			local hologram = internals:FindFirstChild("Hologram")
-			if hologram ~= nil and hologram:IsA("BasePart") then
-				table.insert(ctx.stageBgChanges, {
-					obj = hologram,
-					before = if ctx.hologramBefore ~= nil then ctx.hologramBefore else hologram.Transparency,
-				})
-				hologram.Transparency = 1
-			end
-			if hologram ~= nil then
-				for _, d in ipairs(hologram:GetDescendants()) do
-					if d:IsA("SurfaceGui") and d.Enabled then
-						table.insert(ctx.stageGuiChanges, { obj = d, before = d.Enabled })
-						d.Enabled = false
-					end
-				end
-			end
-		end
-		-- The lobby spot sits in a gap between slabs. A hidden solid deck keeps
-		-- the character out of the void while a room plays and after it ends.
-		local deck = workspace:FindFirstChild("PFNCustomSongsDeck")
-		if deck == nil then
-			local deckSpot: any = ctx.soloSpotInstance
-			if deckSpot == nil or not deckSpot:IsA("BasePart") then
-				local spots = stage:FindFirstChild("Spots")
-				deckSpot = spots and spots:FindFirstChild("BF") or nil
-			end
-			local deckPivot = stage:GetPivot().Position
-			local spotY = if deckSpot ~= nil then deckSpot.Position.Y + deckSpot.Size.Y / 2 else deckPivot.Y
-			deck = Instance.new("Part")
-			deck.Name = "PFNCustomSongsDeck"
-			deck.Anchored = true
-			deck.CanCollide = true
-			deck.CanQuery = false
-			deck.CanTouch = false
-			deck.CastShadow = false
-			deck.TopSurface = Enum.SurfaceType.Smooth
-			deck.BottomSurface = Enum.SurfaceType.Smooth
-			deck.Transparency = 1
-			deck.Size = Vector3.new(36, 1, 26)
-			deck.CFrame = CFrame.new(deckPivot.X, spotY - 3.2, deckPivot.Z)
-			deck.Parent = workspace
-		end
-		parkLobby(ctx)
+	if ctx.spriteOnly then
 		ctx.stageClock0 = os.clock()
+		rep.stageScene = {
+			present = true,
+			spriteOnly = true,
+			map = info.mapName,
+			cuesTotal = #info.cues,
+			prerollMs = info.prerollMax,
+			changesTotal = 0,
+			switches = 0,
+		}
 		local okCues, cueErr = pcall(createStageCues, ctx)
 		if okCues then
 			ctx.stageSyncFn = function(now: number)
@@ -2230,6 +4881,58 @@ local function presentCustomStage(ctx: any): boolean
 			end
 		else
 			ctx.stageCueError = tostring(cueErr)
+			rep.stageScene.cuesFailed = "all"
+		end
+		return true
+	end
+	if info.mapName == nil then
+		rep.stageScene = { present = false, err = info.mapErr or "no-map", cuesTotal = #info.cues }
+		return false
+	end
+	local clone: any = nil
+	local ok, err = xpcall(function()
+		local built, buildErr, look = buildStageModel(ctx, info.mapName)
+		if built == nil then
+			error(buildErr or ("stage model unavailable: " .. info.mapName))
+		end
+		clone = built
+		ctx.stageModel = clone
+		ctx.stageMapName = info.mapName
+		ctx.stageScenery = look
+		ctx.rep.stageScenery = if look then {map = info.mapName, emitters = #look.emitters, moving = #look.moving,
+			kilns = #look.kilns} else nil
+		setStageLighting(ctx, info.mapName)
+		prepareStageSurroundings(ctx)
+		local stageContent = game:GetService("ContentProvider")
+		if stageContent ~= nil then
+			pcall(function()
+				stageContent:PreloadAsync(clone:GetDescendants())
+			end)
+		end
+		-- Publish the stage report before createStageCues so it can attach
+		-- cutscene page/sound preload stats and cue error diagnostics.
+		local parts = 0
+		pcall(function()
+			parts = #clone:GetDescendants()
+		end)
+		rep.stageScene = {
+			present = true,
+			map = info.mapName,
+			parts = parts,
+			bgChanges = #(ctx.stageBgChanges or {}),
+			cuesTotal = #info.cues,
+			prerollMs = info.prerollMax,
+			changesTotal = #(info.changes or {}),
+			switches = 0,
+		}
+		local okCues, cueErr = pcall(createStageCues, ctx)
+		if okCues then
+			ctx.stageSyncFn = function(now: number)
+				syncStageCues(ctx, now)
+			end
+		else
+			ctx.stageCueError = tostring(cueErr)
+			rep.stageScene.cuesFailed = "all"
 		end
 	end, function(e)
 		return debug.traceback(tostring(e), 2)
@@ -2242,33 +4945,49 @@ local function presentCustomStage(ctx: any): boolean
 			end)
 		end
 		ctx.stageModel = nil
+		restoreStageLighting(ctx)
 		restoreStageBackground(ctx)
+		restoreLobbyPark(ctx)
 		local tb = tostring(err)
 		rep.stageScene = { present = false, map = info.mapName, error = tb, trace = string.sub(tb, 1, 900) }
 		ctx.presentError = tb
 		return false
 	end
-	local parts = 0
-	pcall(function()
-		parts = #clone:GetDescendants()
-	end)
-	rep.stageScene = {
-		present = true,
-		map = info.mapName,
-		parts = parts,
-		bgChanges = #(ctx.stageBgChanges or {}),
-		cuesTotal = #info.cues,
-		cuesFailed = ctx.stageCueError ~= nil and "all" or nil,
-		prerollMs = info.prerollMax,
-		changesTotal = #(info.changes or {}),
-		switches = 0,
-	}
 	return true
 end
 
 local function restoreCustomStage(ctx: any)
+	restoreStageLighting(ctx)
+	ctx.stageScenery = nil
 	hideStageCues(ctx)
+	clearSpriteStage(ctx)
 	ctx.stageSyncFn = nil
+	if
+		ctx.pilotState ~= nil
+		or ctx.pilotIntroGui ~= nil
+		or ctx.pilotNoticeGui ~= nil
+	then
+		setPilotAttr(ctx, "Stopped", true)
+		setPilotAttr(ctx, "Finished", true)
+		setPilotAttr(ctx, "SongMs", 0)
+		for _, attrName in ipairs({
+			"CutsceneFrame",
+			"CutscenePage",
+			"PreloadedPages",
+			"MediaError",
+			"IntroActive",
+		}) do
+			setPilotAttr(ctx, attrName, nil)
+		end
+		clearPilotStage(ctx)
+		for _, info in ipairs({ ctx.pilotInfo, ctx.preRollInfo }) do
+			if type(info) == "table" and type(info.report) == "table" then
+				info.report.active = false
+				info.report.stopped = true
+				info.report.introActive = false
+			end
+		end
+	end
 	if ctx.cueContainer ~= nil then
 		pcall(function()
 			ctx.cueContainer:Destroy()
@@ -2300,49 +5019,123 @@ local function showCreditOverlay(ctx: any, flipped: boolean): boolean
 		if gui == nil then
 			return false
 		end
+		local credit = type(ctx.creditInfo) == "table" and ctx.creditInfo or nil
+		local defaults = type(ctx.creditDefaults) == "table" and ctx.creditDefaults or nil
+		local paperRel = credit and rawget(credit, "paper") or nil
+		if paperRel == nil and defaults ~= nil then
+			paperRel = rawget(defaults, "paperTemplate")
+		end
+		local paperContent = paperRel ~= nil and loadLocalContent(ctx.basePath, paperRel) or nil
+		if paperContent == nil then
+			return false
+		end
+		if ctx.creditCard ~= nil and ctx.creditCard.Parent ~= nil then
+			ctx.creditCard:Destroy()
+		end
+		if ctx.creditConnection ~= nil then
+			pcall(function()
+				ctx.creditConnection:Disconnect()
+			end)
+			ctx.creditConnection = nil
+		end
+
 		local tweenService = game:GetService("TweenService")
-		local x = flipped and 810 or 20
-		local frame = Instance.new("Frame")
-		frame.Name = "SongCredit"
-		frame.BackgroundColor3 = Color3.fromRGB(242, 231, 196)
-		frame.BorderSizePixel = 0
-		frame.Position = UDim2.fromOffset(x, 750)
-		frame.Size = UDim2.fromOffset(500, 260)
-		frame.ZIndex = 60
+		local runService = game:GetService("RunService")
+		local camera = workspace.CurrentCamera
+		local viewport = camera ~= nil and camera.ViewportSize or Vector2.new(1280, 720)
+		local scale = math.min(viewport.X / 1280, viewport.Y / 720)
+		if scale <= 0 then
+			scale = 1
+		end
+		-- Keep the paper and text aligned in the source's 1280x720 coordinates.
+		local root = Instance.new("Frame")
+		root.Name = "SongCredit"
+		root.BackgroundTransparency = 1
+		root.AnchorPoint = Vector2.new(0.5, 0.5)
+		root.Position = UDim2.fromScale(0.5, 0.5)
+		root.Size = UDim2.fromOffset(1280, 720)
+		root.ZIndex = 60
+		local uiScale = Instance.new("UIScale")
+		uiScale.Scale = scale
+		uiScale.Parent = root
+
+		local x = flipped and 830 or 20
+		local paper = Instance.new("ImageLabel")
+		paper.Name = "Paper"
+		paper.BackgroundTransparency = 1
+		paper.Position = UDim2.fromOffset(x, 750)
+		paper.Size = UDim2.fromOffset(432, 351)
+		paper.Rotation = 7
+		paper.ScaleType = Enum.ScaleType.Fit
+		paper.ImageContent = paperContent
+		paper.ZIndex = 61
+		paper.Parent = root
+
+		local lines: { string } = {
+			tostring(credit and rawget(credit, "artists") or "N/A"),
+			tostring(credit and rawget(credit, "charters") or "N/A"),
+			tostring(credit and rawget(credit, "coders") or "N/A"),
+		}
 		local label = Instance.new("TextLabel")
+		label.Name = "CreditLines"
 		label.BackgroundTransparency = 1
-		label.Position = UDim2.fromOffset(20, 16)
-		label.Size = UDim2.fromOffset(460, 228)
-		label.Font = Enum.Font.GothamBold
+		label.Position = UDim2.fromOffset(x + 72, 966)
+		label.Size = UDim2.fromOffset(360, 112)
+		label.Font = Enum.Font.RobotoMono
 		label.TextSize = 24
-		label.TextColor3 = Color3.fromRGB(20, 20, 20)
+		label.TextColor3 = Color3.fromRGB(0, 0, 0)
 		label.TextXAlignment = Enum.TextXAlignment.Left
 		label.TextYAlignment = Enum.TextYAlignment.Top
-		label.TextWrapped = true
-		local lines: { string } = { tostring(ctx.rep.songName or "") }
-		if type(ctx.songArtist) == "string" and ctx.songArtist ~= "" and ctx.songArtist ~= "Unknown artist" then
-			table.insert(lines, "by " .. ctx.songArtist)
-		end
+		label.TextWrapped = false
 		label.Text = table.concat(lines, "\n")
-		label.ZIndex = 61
-		label.Parent = frame
-		frame.Parent = gui
+		label.ZIndex = 62
+		label.Parent = root
+
+		ctx.creditCard = root
+		ctx.creditConnection = runService.Heartbeat:Connect(function()
+			if root.Parent == nil or paper.Parent == nil or label.Parent == nil then
+				return
+			end
+			label.Position = UDim2.new(
+				paper.Position.X.Scale,
+				paper.Position.X.Offset + 72,
+				paper.Position.Y.Scale,
+				paper.Position.Y.Offset + 216
+			)
+			label.Rotation = paper.Rotation
+		end)
+
+		root.Parent = gui
+		bindCanvas(ctx, root)
+		paper.Rotation = -10
 		tweenService
-			:Create(frame, TweenInfo.new(1, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+			:Create(paper, TweenInfo.new(1, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
 				Position = UDim2.fromOffset(x, 415),
+				Rotation = 0,
 			})
 			:Play()
 		task.delay(7, function()
-			if frame.Parent == nil then
+			if root.Parent == nil then
 				return
 			end
 			tweenService
-				:Create(frame, TweenInfo.new(1, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+				:Create(paper, TweenInfo.new(1, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
 					Position = UDim2.fromOffset(x, 750),
 				})
 				:Play()
 			task.delay(1.1, function()
-				frame:Destroy()
+				if root.Parent ~= nil then
+					root:Destroy()
+				end
+				if ctx.creditConnection ~= nil then
+					pcall(function()
+						ctx.creditConnection:Disconnect()
+					end)
+					ctx.creditConnection = nil
+				end
+				if ctx.creditCard == root then
+					ctx.creditCard = nil
+				end
 			end)
 		end)
 		return true
@@ -2352,7 +5145,7 @@ end
 
 local function showCenterText(ctx: any, text: string, color: Color3): boolean
 	local ok, res = pcall(function()
-		local gui = getEventOverlay(ctx)
+		local gui = getEventCanvas(ctx)
 		if gui == nil then
 			return false
 		end
@@ -2430,7 +5223,7 @@ end
 
 local function chatAdd(ctx: any, speaker: string, message: string): boolean
 	local ok, res = pcall(function()
-		local gui = getEventOverlay(ctx)
+		local gui = getEventCanvas(ctx)
 		if gui == nil then
 			return false
 		end
@@ -2439,7 +5232,7 @@ local function chatAdd(ctx: any, speaker: string, message: string): boolean
 			container.Name = "Chat"
 			container.BackgroundTransparency = 1
 			container.AnchorPoint = Vector2.new(0, 1)
-			container.Position = UDim2.fromOffset(10, -10)
+			container.Position = UDim2.new(0, 10, 1, -10)
 			container.Size = UDim2.fromOffset(560, 240)
 			container.ZIndex = 60
 			container.Parent = gui
@@ -2499,6 +5292,7 @@ end
 local function dispatchTimelineItem(ctx: any, item: any)
 	local counts = ctx.counts
 	if item.kind == "oppHit" then
+		if ctx.gameplay.drain ~= nil then return end
 		if ctx.opponentSans then
 			counts.oppHitSkippedSans += 1
 			return
@@ -2540,6 +5334,33 @@ local function dispatchTimelineItem(ctx: any, item: any)
 
 	local name = item.name
 	local params = item.params
+	if name == "Alt Idle Animation" then
+		if setImportedIdle(ctx, params[1], params[2]) then
+			counts.eventsFired += 1
+		else
+			counts.unsupportedEvents += 1
+			counts.unsupportedNames[name] = true
+		end
+		return
+	end
+	if name == "PFN Beat Idle" then
+		ctx.beatIdle = params[1] == "true"
+		ctx.lastIdleBeat = ctx.refs.modules.Conductor.Beat
+		counts.eventsFired += 1
+		return
+	end
+	if name == "PFN Character Trail" then
+		ctx.trailSides = {L = (tonumber(params[1]) or 0) > 0, R = (tonumber(params[2]) or 0) > 0}
+		counts.eventsFired += 1
+		return
+	end
+	if name == "PFN Stage Call" then
+		local ok, applied = pcall(StageCallbacks.call, ctx, params)
+		if ok and applied then counts.eventsFired += 1
+		elseif not ok then counts.eventsFailed += 1
+		else counts.unsupportedEvents += 1; counts.unsupportedNames[name] = true end
+		return
+	end
 	if name == "BPM Change" then
 		-- Native: the converter already emitted top-level bpmChanges, which
 		-- the engine maps in parseChart. Do not dispatch a second time.
@@ -2576,6 +5397,15 @@ local function dispatchTimelineItem(ctx: any, item: any)
 	if name == "Play Animation" then
 		local p1 = type(params) == "table" and params[1] or nil
 		local p2 = type(params) == "table" and params[2] or nil
+		if ctx.spriteOnly then
+			if playSpriteAnimation(ctx, psychCharacterSide(p2), tostring(p1), 0) then
+				counts.eventsFired += 1
+			else
+				counts.unsupportedEvents += 1
+				counts.unsupportedNames[name] = true
+			end
+			return
+		end
 		if type(p1) == "string" and tonumber(p1) == nil and type(p2) == "string" then
 			-- Psych format [anim, character]: Afternight's native handler.
 			if triggerImportedEvent(ctx, "Play Animation", params) then
@@ -2734,17 +5564,20 @@ local function dispatchTimelineItem(ctx: any, item: any)
 	if name == "Change Character" then
 		local targetName = tostring(type(params) == "table" and params[1] or ""):lower()
 		local newChar = tostring(type(params) == "table" and params[2] or "")
-		if targetName == "gf" or targetName == "girlfriend" then
-			-- No local GF rig to swap; counted as handled.
-			counts.eventsFired += 1
+		local side = psychCharacterSide(targetName)
+		if side == "GF" then
+			counts.characterGfSkipped = (counts.characterGfSkipped or 0) + 1
 			return
 		end
-		local side = (targetName == "dad" or targetName == "opponent") and "L" or "R"
 		local iconKey = newChar
 		if type(ctx.characterIcons) == "table" and ctx.characterIcons[newChar:lower()] ~= nil then
 			iconKey = tostring(ctx.characterIcons[newChar:lower()])
 		end
 		local iconRel: any = nil
+		local swap: any = nil
+		for _, entry in ipairs(ctx.swapIcons or {}) do
+			if tostring(entry.character):lower() == newChar:lower() then swap = entry; break end
+		end
 		if type(ctx.manifestIcons) == "table" then
 			iconRel = ctx.manifestIcons[iconKey] or ctx.manifestIcons[iconKey:lower()]
 			if iconRel == nil then
@@ -2756,12 +5589,13 @@ local function dispatchTimelineItem(ctx: any, item: any)
 				end
 			end
 		end
+		if swap ~= nil and type(swap.iconPath) == "string" then iconRel = swap.iconPath end
 		local content = iconRel ~= nil and loadLocalContent(ctx.basePath, iconRel) or nil
 		local loadIconFn = rawget(ctx.refs.globals, "loadIcon")
 		if content ~= nil and type(loadIconFn) == "function" then
 			local meta: any = {
 				Asset = content,
-				Size = Vector2.new(150, 150),
+				Size = Vector2.new(if swap then swap.iconWidth or 150 else 150, if swap then swap.iconHeight or 150 else 150),
 				IconCount = 1,
 				Facing = side,
 				FlipAutomatically = true,
@@ -2796,9 +5630,17 @@ local function schedulerLoop(ctx: any)
 	while ctx.alive and activeCtx == ctx and (ctx.phase == "playing" or ctx.phase == "finishing") do
 		local now = nowMs(ctx)
 		if now >= 0 then
+			syncGameplay(ctx, now)
 			while idx <= #timeline and timeline[idx].time <= now do
 				dispatchTimelineItem(ctx, timeline[idx])
 				idx += 1
+			end
+			if not ctx.characterEffectsFailed then
+				local okEffects, errEffects = pcall(syncCharacterEffects, ctx, now)
+				if not okEffects then
+					ctx.characterEffectsFailed = true
+					ctx.rep.characterEffectsError = tostring(errEffects)
+				end
 			end
 		end
 		if ctx.stageSyncFn then
@@ -2834,6 +5676,7 @@ local function restoreTempSettings(ctx: any): boolean
 	rawset(dataTable, "SVChanges", saved.SVChanges)
 	rawset(dataTable, "OpponentIcon", saved.OpponentIcon)
 	rawset(dataTable, "OpponentIconPack", saved.OpponentIconPack)
+	rawset(dataTable, "HideCharacters", saved.HideCharacters)
 	ctx.settingsRestored = true
 	return rawget(dataTable, "FakeOpponentInput") == saved.FakeOpponentInput
 		and rawget(dataTable, "DisableOpponentStrums") == saved.DisableOpponentStrums
@@ -2842,6 +5685,7 @@ local function restoreTempSettings(ctx: any): boolean
 		and rawget(dataTable, "SVChanges") == saved.SVChanges
 		and rawget(dataTable, "OpponentIcon") == saved.OpponentIcon
 		and rawget(dataTable, "OpponentIconPack") == saved.OpponentIconPack
+		and rawget(dataTable, "HideCharacters") == saved.HideCharacters
 end
 
 local function doTeardown(ctx: any): any
@@ -2864,8 +5708,36 @@ local function doTeardown(ctx: any): any
 	step("scheduler-off", function()
 		ctx.alive = false
 	end)
+	step("gameplay-callbacks", function()
+		if ctx.gameplayPack ~= nil and ctx.gameplayCallbacks ~= nil then
+			ctx.gameplayPack:remove(ctx.gameplayCallbacks)
+		end
+		ctx.gameplayPack, ctx.gameplayCallbacks = nil, nil
+		if ctx.gameplayInputConnection ~= nil then
+			ctx.gameplayInputConnection:Disconnect()
+			ctx.gameplayInputConnection = nil
+		end
+		ctx.custardFeedbackToken = (ctx.custardFeedbackToken or 0) + 1
+		for _, connection in ipairs(ctx.layoutConnections or {}) do connection:Disconnect() end
+		ctx.layoutConnections = nil
+	end)
+	step("gameplay-health", function()
+		restoreGameplayHealth(ctx)
+	end)
 	step("solo-board", function()
 		restoreSoloBoard(ctx)
+	end)
+	step("character-effects", function()
+		restoreCharacterEffects(ctx)
+	end)
+	step("stage-callbacks", function()
+		StageCallbacks.clear(ctx)
+	end)
+	step("stage-glow", function()
+		restoreStageGlow(ctx)
+	end)
+	step("camera-zoom-completion", function()
+		restoreCameraZoomCompletion(ctx)
 	end)
 	step("custom-stage", function()
 		restoreCustomStage(ctx)
@@ -2964,8 +5836,19 @@ local function doTeardown(ctx: any): any
 				rawset(entry, "Audio", ctx.prevAudio)
 			end
 		end
+		if ctx.countdownOverrideEntry ~= nil then
+			rawset(ctx.countdownOverrideEntry, "Countdown", ctx.prevRegistryCountdown)
+			ctx.countdownOverrideEntry = nil
+		end
 	end)
 	step("custom-overlay", function()
+		if ctx.creditConnection ~= nil then
+			pcall(function()
+				ctx.creditConnection:Disconnect()
+			end)
+			ctx.creditConnection = nil
+		end
+		ctx.creditCard = nil
 		if ctx.overlayGui ~= nil then
 			ctx.overlayGui:Destroy()
 			ctx.overlayGui = nil
@@ -3043,6 +5926,7 @@ function M.stop()
 	rep.soloBoard = ctx.rep.soloBoard
 	rep.avatars = ctx.rep.avatars
 	rep.stageScene = ctx.rep.stageScene
+	rep.pilot = ctx.rep.pilot
 	if rep.ok then
 		-- Safety net: if clearUp left the local character falling far below
 		-- the stage (its lobby floor was parked during the song), put them
@@ -3483,8 +6367,58 @@ reopenSoloSelector = function(ctx: any): (boolean, string?)
 	return ok, ok and nil or tostring(err)
 end
 
-local function installCountdownAssets(ctx: any, basePath: string, manifest: any): (boolean, string?)
-	local countdown = rawget(manifest, "countdown")
+local function prepareNativeCountdown(ctx: any): (boolean, string?)
+	local localPlayer = game:GetService("Players").LocalPlayer
+	local gui = localPlayer ~= nil and localPlayer:FindFirstChild("PlayerGui") or nil
+	if gui == nil then
+		return false, "PlayerGui unavailable for native countdown"
+	end
+	local storage = game:GetService("ReplicatedStorage")
+	local function cached(): any
+		local container = gui:FindFirstChild("__AssetContainer")
+		local root = container ~= nil and container:FindFirstChild("Countdowns") or nil
+		local native = root ~= nil and root:FindFirstChild(NATIVE_COUNTDOWN) or nil
+		if native ~= nil then
+			return native
+		end
+		local modules = storage:FindFirstChild("Modules")
+		local assets = modules ~= nil and modules:FindFirstChild("Assets") or nil
+		root = assets ~= nil and assets:FindFirstChild("Countdowns") or nil
+		return root ~= nil and root:FindFirstChild(NATIVE_COUNTDOWN) or nil
+	end
+	if cached() ~= nil then
+		return true, nil
+	end
+	if guard.active then
+		return false, "native countdown must be prepared before the network guard"
+	end
+	local events = storage:FindFirstChild("Events")
+	local engine = events ~= nil and events:FindFirstChild("Engine") or nil
+	local request = engine ~= nil and engine:FindFirstChild("RequestEvent") or nil
+	if request == nil or not request:IsA("RemoteEvent") then
+		return false, "native asset request unavailable"
+	end
+	-- A blocked AssetReplicator request leaves an empty queue that suppresses retries.
+	local ok, err = atGameIdentity(function()
+		request:FireServer("Countdowns", NATIVE_COUNTDOWN, {persistentInstance = true})
+	end)
+	if not ok then
+		return false, tostring(err)
+	end
+	local deadline = os.clock() + 5
+	repeat
+		if cached() ~= nil then
+			return true, nil
+		end
+		if not ctx.alive then
+			return false, "native countdown preparation cancelled"
+		end
+		task.wait(0.03)
+	until os.clock() >= deadline
+	return false, "native countdown did not arrive within 5 seconds"
+end
+
+local function installCountdownAssets(ctx: any, basePath: string, countdown: any): (boolean, string?)
 	if type(countdown) ~= "table" then
 		return true, nil
 	end
@@ -3495,23 +6429,45 @@ local function installCountdownAssets(ctx: any, basePath: string, manifest: any)
 	if localPlayer == nil then
 		return false, "LocalPlayer unavailable"
 	end
-	local atlasRel = rawget(countdown, "afternightXml") == nil and rawget(countdown, "atlas")
-		or rawget(countdown, "atlas")
-	local xmlRel = rawget(countdown, "afternightXml") or rawget(countdown, "xml")
-	if not isSafeRel(atlasRel) or not isSafeRel(xmlRel) then
-		return false, "unsafe countdown asset path"
+	local stepsMap = rawget(countdown, "steps")
+	local stepNames = { "three", "two", "one", "go" }
+	local useSteps = type(stepsMap) == "table"
+	if useSteps then
+		for _, soundKey in ipairs(stepNames) do
+			local rel = rawget(stepsMap, soundKey)
+			if not (soundKey == "three" and rel == "") and not isSafeRel(rel) then
+				useSteps = false
+				break
+			end
+		end
 	end
-	local okAtlas, atlasUri = pcall(getcustomassetFn, joinPath(basePath, atlasRel))
-	if not okAtlas or type(atlasUri) ~= "string" or atlasUri == "" then
-		return false, "countdown atlas getcustomasset failed: " .. tostring(atlasUri)
-	end
-	local okXml, xmlText = readWorkspaceText(joinPath(basePath, xmlRel))
-	if not okXml then
-		return false, "countdown xml read failed: " .. tostring(xmlText)
+	local atlasUri: any = nil
+	local xmlText: any = nil
+	if not useSteps then
+		local atlasRel = rawget(countdown, "atlas")
+		local xmlRel = rawget(countdown, "afternightXml") or rawget(countdown, "xml")
+		if not isSafeRel(atlasRel) or not isSafeRel(xmlRel) then
+			return false, "unsafe or incomplete countdown assets"
+		end
+		local okAtlas, uri = pcall(getcustomassetFn, joinPath(basePath, atlasRel))
+		if not okAtlas or type(uri) ~= "string" or uri == "" then
+			return false, "countdown atlas getcustomasset failed: " .. tostring(uri)
+		end
+		local okXml, text = readWorkspaceText(joinPath(basePath, xmlRel))
+		if not okXml then
+			return false, "countdown xml read failed: " .. tostring(text)
+		end
+		atlasUri = uri
+		xmlText = text
 	end
 	local sounds = rawget(countdown, "sounds")
 	if type(sounds) ~= "table" then
 		return false, "countdown sounds missing in manifest"
+	end
+	for _, soundKey in ipairs(stepNames) do
+		if not isSafeRel(rawget(sounds, soundKey)) then
+			return false, "unsafe countdown sound path for " .. tostring(soundKey)
+		end
 	end
 	local gui = localPlayer:FindFirstChild("PlayerGui")
 	if gui == nil then
@@ -3542,7 +6498,10 @@ local function installCountdownAssets(ctx: any, basePath: string, manifest: any)
 	end
 	local folder = Instance.new("Folder")
 	folder.Name = "PFNCountdown"
-	folder:SetAttribute("Scale", 0.45)
+	folder:SetAttribute("Scale", math.clamp(tonumber(rawget(countdown, "scale")) or 0.45, 0.1, 1))
+	-- Parent under the container while building so PreloadAsync and IsLoaded
+	-- actually see the steps and sounds; move under Countdowns once ready.
+	folder.Parent = container
 	ctx.countdownFolder = folder
 	local steps = {
 		{ "Three", "three", "3" },
@@ -3550,25 +6509,47 @@ local function installCountdownAssets(ctx: any, basePath: string, manifest: any)
 		{ "One", "one", "1" },
 		{ "Go", "go", "Go" },
 	}
-	local stepsMap = rawget(countdown, "steps")
+	local warmup = Instance.new("Frame")
+	warmup.Name = "CountdownPreload"
+	warmup.BackgroundTransparency = 1
+	warmup.BorderSizePixel = 0
+	warmup.Size = UDim2.fromOffset(3, 3)
+	warmup.Position = UDim2.fromScale(0.5, 0.5)
+	warmup.Parent = container
+	local preload: { any } = {}
+	local imageSamples: { any } = {}
 	for _, step in ipairs(steps) do
 		local stepName = step[1]
 		local soundKey = step[2]
-		local soundName = step[3]
 		local value = Instance.new("StringValue")
 		value.Name = stepName
 		value:SetAttribute("Factor", 1)
 		value.Parent = folder
-		local stepRel = type(stepsMap) == "table" and rawget(stepsMap, soundKey) or nil
-		if isSafeRel(stepRel) then
-			-- Static cropped GF frame: Afternight's non-sprite countdown path.
+		if useSteps then
+			local stepRel = rawget(stepsMap, soundKey)
+			if stepRel == "" and soundKey == "three" then
+				value.Value = ""
+				continue
+			end
+			-- Static step image: Afternight's non-sprite countdown path.
 			-- (XML sprite modules created by the executor fail to require
-			-- from the game thread in Frost, so steps are preferred.)
+			-- from the game thread in Frost, so static steps are preferred.)
 			local okUri, uri = pcall(getcustomassetFn, joinPath(basePath, stepRel))
 			if not okUri or type(uri) ~= "string" or uri == "" then
+				folder:Destroy()
+				warmup:Destroy()
 				return false, "countdown step getcustomasset failed for " .. tostring(soundKey)
 			end
 			value.Value = uri
+			local sample = Instance.new("ImageLabel")
+			sample.Name = "StepSample"
+			sample.BackgroundTransparency = 1
+			sample.Image = uri
+			sample.ImageTransparency = 0.98
+			sample.Size = UDim2.fromOffset(3, 3)
+			sample.Parent = warmup
+			table.insert(preload, sample)
+			table.insert(imageSamples, sample)
 		else
 			value.Value = atlasUri
 			local xmlMod = Instance.new("ModuleScript")
@@ -3577,6 +6558,8 @@ local function installCountdownAssets(ctx: any, basePath: string, manifest: any)
 				xmlMod.Source = "return " .. string.format("%q", xmlText)
 			end)
 			if not okSrc then
+				folder:Destroy()
+				warmup:Destroy()
 				return false, "countdown xml source failed: " .. tostring(errSrc)
 			end
 			xmlMod.Parent = value
@@ -3589,11 +6572,10 @@ local function installCountdownAssets(ctx: any, basePath: string, manifest: any)
 		local soundKey = step[2]
 		local soundName = step[3]
 		local rel = rawget(sounds, soundKey)
-		if not isSafeRel(rel) then
-			return false, "unsafe countdown sound path for " .. tostring(soundKey)
-		end
 		local okUri, uri = pcall(getcustomassetFn, joinPath(basePath, rel))
 		if not okUri or type(uri) ~= "string" or uri == "" then
+			folder:Destroy()
+			warmup:Destroy()
 			return false, "countdown sound getcustomasset failed for " .. tostring(soundKey)
 		end
 		local sound = Instance.new("Sound")
@@ -3601,7 +6583,53 @@ local function installCountdownAssets(ctx: any, basePath: string, manifest: any)
 		sound.SoundId = uri
 		sound.Volume = 1
 		sound.Parent = audioFolder
+		table.insert(preload, sound)
 	end
+	-- Decode step images and audio before loadSong begins the countdown.
+	local loadedImages, loadedSounds = 0, 0
+	if #preload > 0 then
+		local contentProvider = game:GetService("ContentProvider")
+		if contentProvider ~= nil then
+			pcall(function()
+				contentProvider:PreloadAsync(preload)
+			end)
+		end
+		local deadline = os.clock() + 3
+		repeat
+			local missing = 0
+			for _, sample in ipairs(imageSamples) do
+				if sample.Parent ~= nil and not sample.IsLoaded then
+					missing += 1
+				end
+			end
+			for _, sound in ipairs(preload) do
+				if sound:IsA("Sound") and not sound.IsLoaded then
+					missing += 1
+				end
+			end
+			if missing == 0 or not ctx.alive or os.clock() >= deadline then
+				break
+			end
+			task.wait(0.03)
+		until false
+		for _, sample in ipairs(imageSamples) do
+			if sample.IsLoaded then
+				loadedImages += 1
+			end
+		end
+		for _, sound in ipairs(preload) do
+			if sound:IsA("Sound") and sound.IsLoaded then
+				loadedSounds += 1
+			end
+		end
+	end
+	warmup:Destroy()
+	ctx.rep.countdownPreload = {
+		steps = #imageSamples,
+		stepsLoaded = loadedImages,
+		sounds = 4,
+		soundsLoaded = loadedSounds,
+	}
 	folder.Parent = root
 	return true, nil
 end
@@ -3754,7 +6782,25 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	rep.difficulty = diffKey
 	rep.rate = rate
 	local stageInfo = resolveStageForPlay(modRecord, manifest, song, diffEntry)
-	rep.stageScene = { present = false, map = stageInfo.mapName, err = stageInfo.mapErr, cuesTotal = #stageInfo.cues }
+	local pilotInfo = resolvePilotForPlay(manifest, song, diffEntry, basePath)
+	if pilotInfo ~= nil then
+		rep.pilot = pilotInfo.report
+	end
+	local preRollInfo: any = nil
+	if pilotInfo == nil or pilotInfo.valid ~= true then
+		preRollInfo = resolvePreRollCutscene(stageInfo, basePath)
+		if preRollInfo ~= nil then
+			rep.preRoll = preRollInfo.report
+		end
+	end
+	local introInfo: any = nil
+	if pilotInfo ~= nil and pilotInfo.valid == true then
+		introInfo = pilotInfo
+	elseif preRollInfo ~= nil and preRollInfo.valid == true then
+		introInfo = preRollInfo
+	end
+	local initialMap = stageInfo.mapName
+	rep.stageScene = { present = false, map = initialMap, err = stageInfo.mapErr, cuesTotal = #stageInfo.cues }
 
 	-- Require a real solo Speaker context. This is the supported match
 	-- start path: the player entered the spot themselves and Afternight
@@ -3840,6 +6886,14 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	local botSide = soloStage.side == "L" and "R" or "L"
 	local opponentIcon = opponentIconMeta(basePath, song, diffEntry, botSide)
 	rep.opponentIcon = opponentIcon ~= nil
+	local countdownKind, countdownChoice = resolveCountdownChoice(song, manifest)
+	rep.countdown = {
+		kind = countdownKind,
+		source = if countdownKind == "custom"
+			then tostring((type(countdownChoice) == "table" and rawget(countdownChoice, "source")) or "countdown")
+			elseif countdownKind == "skip" then tostring((type(countdownChoice) == "table" and rawget(countdownChoice, "source")) or "song-skip")
+			else NATIVE_COUNTDOWN,
+	}
 
 	local ctx: any = {
 		refs = refs,
@@ -3847,10 +6901,25 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		modName = modName,
 		basePath = basePath,
 		modRecord = modRecord,
+		countdownKind = countdownKind,
+		countdownChoice = countdownChoice,
 		songArtist = rawget(song, "artist"),
+		presentation = rawget(song, "presentation"),
+		spriteOnly = type(rawget(song, "presentation")) == "table"
+			and rawget(rawget(song, "presentation"), "mode") == "sprite-black",
+		creditInfo = rawget(song, "credits"),
 		manifestIcons = rawget(manifest, "icons"),
 		characterIcons = rawget(manifest, "characterIcons"),
+		swapIcons = rawget(diffEntry, "swapIcons"),
 		sections = decodedSong.notes,
+		bpm = decodedSong.bpm,
+		gameplay = rawget(diffEntry, "gameplay") or {},
+		rate = rate,
+		healthResets = {},
+		custardNotes = {},
+		custardTaken = {},
+		pendingGains = {},
+		collected = 0,
 		duetCam = false,
 		phase = "preparing",
 		alive = true,
@@ -3879,6 +6948,13 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		prevHudSettings = nil,
 		hudSettingsPatched = false,
 		stageSceneInfo = stageInfo,
+		pilotInfo = pilotInfo,
+		preRollInfo = preRollInfo,
+		introInfo = introInfo,
+		skipPreRollCues = introInfo ~= nil and introInfo.valid == true,
+		pilotIntroGui = nil,
+		pilotNoticeGui = nil,
+		pilotState = nil,
 		stageModel = nil,
 		stageBgChanges = nil,
 		stageGuiChanges = nil,
@@ -3911,6 +6987,15 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	}
 	activeCtx = ctx
 	M.playing = true
+	StageScenery.prepare(ctx, decoded)
+	ctx.rep.gameplay = {collected = 0}
+	for _, section in ipairs(ctx.sections) do
+		for _, note in ipairs(section.sectionNotes or {}) do
+			if note[4] == "CustardNote" and tonumber(note[2]) ~= nil then
+				ctx.custardNotes[tostring(note[1]) .. ":" .. tostring(note[2] % 4)] = true
+			end
+		end
+	end
 
 	local function abort(stage: string, err: any): any
 		rep.stage = stage
@@ -3935,7 +7020,16 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		return rep
 	end
 
-	-- Local-only guard first: nothing below may reach the network.
+	-- Cache the game's default assets before local playback blocks asset requests.
+	if ctx.countdownKind ~= "skip" then
+		local ready, err = prepareNativeCountdown(ctx)
+		rep.nativeCountdownReady = ready
+		rep.nativeCountdownError = err
+		if not ready and ctx.countdownKind == "native" then
+			return abort("countdown-unavailable", err)
+		end
+	end
+	-- Nothing below may reach the network.
 	if not installGuard() then
 		return abort("guard-unavailable", guard.installError or "hookmetamethod/getnamecallmethod unavailable")
 	end
@@ -3959,6 +7053,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 			SVChanges = rawget(dataTable, "SVChanges"),
 			OpponentIcon = rawget(dataTable, "OpponentIcon"),
 			OpponentIconPack = rawget(dataTable, "OpponentIconPack"),
+			HideCharacters = rawget(dataTable, "HideCharacters"),
 		}
 		ctx.settingsApplied = true
 		rawset(dataTable, "FakeOpponentInput", true)
@@ -3967,6 +7062,9 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		rawset(dataTable, "MedalAutoclip", false)
 		rawset(dataTable, "AutomaticBotplay", false)
 		rawset(dataTable, "SVChanges", true)
+		if ctx.spriteOnly then
+			rawset(dataTable, "HideCharacters", true)
+		end
 		if ctx.opponentIconMeta ~= nil then
 			rawset(dataTable, "OpponentIcon", ctx.opponentIconMeta)
 			rawset(dataTable, "OpponentIconPack", nil)
@@ -4090,11 +7188,29 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		rawset(entry, "Audio", audioInfo)
 	end
 
-	local okCountdown, errCountdown = installCountdownAssets(ctx, basePath, manifest)
+	local okCountdown, errCountdown = true, nil
+	if ctx.countdownKind == "custom" then
+		okCountdown, errCountdown = installCountdownAssets(ctx, basePath, ctx.countdownChoice)
+	end
 	rep.countdownInstalled = okCountdown
 	if not okCountdown then
-		return abort("countdown-assets-failed", errCountdown)
+		rep.countdownError = errCountdown
+		if not rep.nativeCountdownReady then
+			return abort("countdown-unavailable", rep.nativeCountdownError or errCountdown)
+		end
+		if ctx.countdownFolder ~= nil then
+			ctx.countdownFolder:Destroy()
+			ctx.countdownFolder = nil
+		end
+		local entry = rawget(rawget(modRecord.entry, "Songs"), ctx.registryKey)
+		ctx.countdownOverrideEntry = entry
+		ctx.prevRegistryCountdown = rawget(entry, "Countdown")
+		rawset(entry, "Countdown", NATIVE_COUNTDOWN)
+		ctx.countdownKind = "native-fallback"
+		rep.countdown.kind = "native-fallback"
+		rep.countdown.error = errCountdown
 	end
+	preloadPlayIcons(ctx, song, diffEntry)
 
 	rep.stage = "loading"
 	do
@@ -4196,11 +7312,72 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		end
 	end
 
+	-- Start avatar/rig preparation before any pre-roll so opponent avatar lookups
+	-- and ApplyDescriptionResetAsync finish before the engine Start listener.
+	if not installStageGlow(ctx) then rep.stageGlow = {installed = false} end
+	rep.cameraZoomCompletion = installCameraZoomCompletion(ctx)
+	ctx.avatarPreparing = true
+	local presentedBefore, presentBeforeErr = pcall(presentSolo, ctx)
+	ctx.soloPresentedBeforeStart = presentedBefore
+	if not presentedBefore then
+		ctx.rep.presentationError = tostring(presentBeforeErr)
+	end
+
 	-- Custom 3D stage + cinematic cues beside the native stage. Purely
 	-- cosmetic: any failure leaves the native solo stage untouched.
 	local okStage, errStage = pcall(presentCustomStage, ctx)
 	if not okStage then
 		rep.stageScene = { present = false, error = tostring(errStage) }
+	end
+	local okCallbacks, errCallbacks = pcall(StageCallbacks.create, ctx)
+	if not okCallbacks then
+		rep.stageCallbacks = {error = tostring(errCallbacks)}
+		StageCallbacks.clear(ctx)
+	end
+	if ctx.spriteOnly then
+		local okSprite, spriteErr = pcall(createSpriteStage, ctx)
+		if not okSprite then
+			rep.spriteStageError = tostring(spriteErr)
+		end
+	end
+
+	-- Pilot cutscene: prepare the converted page/audio overlay over the 3D
+	-- stage and play it before the engine Start listener. Skipping or natural
+	-- end falls straight through to Start; media failure has already cleared
+	-- the intro and shown the notice.
+	if type(ctx.introInfo) == "table" and ctx.introInfo.valid == true then
+		local okPrep, prepErr = pcall(preparePilotCutscene, ctx)
+		if not okPrep then
+			if type(ctx.introInfo.report) == "table" then
+				ctx.introInfo.report.active = false
+				ctx.introInfo.report.err = tostring(prepErr)
+				ctx.introInfo.report.introMediaFailed = true
+			end
+			pcall(clearPilotStage, ctx)
+		end
+	end
+	if
+		type(ctx.introInfo) == "table"
+		and ctx.introInfo.valid == true
+		and type(ctx.pilotState) == "table"
+		and ctx.pilotState.introContainer ~= nil
+	then
+		pcall(function()
+			local leave = rawget(refs.env, "leaveLoadingState")
+			if type(leave) == "function" then
+				atGameIdentity(function()
+					return leave()
+				end)
+			end
+		end)
+		local okIntro, introErr = pcall(runPilotIntro, ctx)
+		if not okIntro then
+			if type(ctx.introInfo.report) == "table" then
+				ctx.introInfo.report.introError = tostring(introErr)
+				ctx.introInfo.report.introActive = false
+			end
+			pcall(clearPilotIntro, ctx)
+		end
 	end
 
 	-- loadSong set stageRemote from the solo stage's Hits remote. Keep it
@@ -4223,6 +7400,12 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		end
 	end
 
+	if ctx.soloPresentedBeforeStart then
+		rep.avatarPreload = waitForSoloAvatars(ctx, 8)
+	end
+	local callbacksOk, callbacksResult = pcall(attachGameplayCallbacks, ctx)
+	rep.gameplay.callbacksAttached = callbacksOk and callbacksResult == true
+	if not callbacksOk then rep.gameplay.callbackError = tostring(callbacksResult) end
 	local startFn = rawget(rawget(refs.networkFunctions, "remoteListen"), "Start")
 	if type(startFn) ~= "function" then
 		return abort("no-start-listener", "NetworkFunctions.remoteListen.Start missing")
@@ -4238,7 +7421,15 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	rep.start_loadedSong = rawget(refs.state, "loadedSong")
 
 	ctx.phase = "playing"
-	local presented, presentationErr = pcall(presentSolo, ctx)
+	ctx.avatarPreparing = false
+	local presented, presentationErr = true, nil
+	if ctx.soloPresentedBeforeStart then
+		if ctx.refreshSolo ~= nil then
+			presented, presentationErr = pcall(ctx.refreshSolo)
+		end
+	else
+		presented, presentationErr = pcall(presentSolo, ctx)
+	end
 	if not presented then
 		rep.presentationError = tostring(presentationErr)
 		rep.soloBoard = rep.soloBoard or "unavailable"

@@ -74,8 +74,6 @@ def compile_track(song, events, hashes, zoom, step_ms):
         if ALT_STAGE in hashes and not centered and bool(section.get("mustHitSection")) != side:
             side = not side
             zoom_to(time, 0.6 if side else 0.4, 2)
-        if title == "bullshit" and RULE in hashes and index in (40, 56, 72):
-            groups[time].append(["Afternight Game Fade", index == 56, 1])
         if title == "painless" and MAIN_STAGE in hashes and index in (56, 60, 64):
             for cam in ("camGame", "camHUD"):
                 groups[time].append(["Set Property", cam + ".angle", {56: 10, 60: -10, 64: 0}[index]])

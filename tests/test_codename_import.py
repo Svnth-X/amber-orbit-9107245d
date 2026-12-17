@@ -585,6 +585,16 @@ class PsychPackTests(unittest.TestCase):
             out, _ = IMPORTER.convert_psych_chart(data, collection=pack, script_hashes=scripts)
             self.assertEqual([e["time"] for e in out["pfnEvents"] if e["name"] == "CamZoom Change"], [200, 300, 400])
 
+    def test_yerman_source_muted_storyboard_stays_muted_in_media_cues(self):
+        adapter = IMPORTER.yerman_effects
+        _, _, _, cues = adapter.compile_track(
+            {"notes": [{"sectionBeats": 4, "sectionNotes": []}]},
+            [], {adapter.H_FUEGOBG}, 1, lambda step: step * 125,
+        )
+        self.assertEqual(len(cues), 1)
+        self.assertEqual(cues[0]["path"], "videos/YUHSTORYBOARD.mp4")
+        self.assertTrue(cues[0]["muted"])
+
     def test_yerman_zoom_preserves_invalid_changes(self):
         invalid = [["add"], ["add", None], ["add", True], ["add", "nan"], ["sub", "1_0"],
                    ["add", "1_0"], ["add", "1e308"], ["sub", "1"], [" add", ".1"], ["ADD", ".1"]]
@@ -756,6 +766,15 @@ class PsychPackTests(unittest.TestCase):
         pibby, _ = IMPORTER.convert_psych_chart(source, script_hashes={IMPORTER.PIBBY_EVENTS_SHA256})
         shakes = [t for t, group in pibby["song"]["events"] if any(e[0] == "Screen Shake" for e in group)]
         self.assertEqual(shakes, [246600, 253000, 260200, 265800])
+
+    def test_shelixir_intro_fade_requires_the_reviewed_song_script(self):
+        source = {"song": "shelixir", "bpm": 150, "notes": [{"sectionBeats": 8}]}
+        untouched, _ = IMPORTER.convert_psych_chart(source)
+        self.assertEqual(untouched["song"]["events"], [])
+        converted, report = IMPORTER.convert_psych_chart(
+            source, script_hashes={IMPORTER.SHELIXIR_INTRO_SHA256})
+        self.assertEqual(converted["song"]["events"], [[0, [["Afternight Fade", 8, 0]]]])
+        self.assertEqual(report["scriptedEffects"], 1)
 
     def test_mesmerized_tilt_zoom_and_vertical_bounce_are_independent(self):
         source = {"song": "chorus", "bpm": 120, "notes": [
@@ -992,9 +1011,9 @@ class SuppliedPackTests(unittest.TestCase):
                     for line in source["strumLines"][:2] for item in line["notes"]
                 ], key=lambda row: (row[0], row[1]))
                 self.assertEqual(rows(converted), expected_rows)
-                self.assertEqual(converted["pfnEvents"], sorted(
-                    [event for event in source["events"] if event["name"] == "HScript Call"],
-                    key=lambda event: event["time"]))
+                calls = sorted([event for event in source["events"] if event["name"] == "HScript Call"],
+                               key=lambda event: event["time"])
+                self.assertEqual(converted["pfnEvents"], [{**event, "name": "PFN Stage Call"} for event in calls])
                 turns = converted["song"]["camEvents"]
                 self.assertEqual(turns[0]["StrumTime"], 0)
                 self.assertTrue(all(a["StrumTime"] < b["StrumTime"] and a["Target"] != b["Target"]
@@ -1033,8 +1052,22 @@ class SuppliedPackTests(unittest.TestCase):
             self.assertEqual(audio["Voices-bf"], "player-vocals")
             self.assertEqual(audio[opponent_name], "opponent-vocals")
         events = {entry["name"]: entry for entry in self.songs["firebrand"]["difficulties"][0]["eventReport"]}
-        self.assertEqual(events["HScript Call"]["status"], "counted-noop")
+        self.assertEqual(events["HScript Call"]["status"], "partial-port")
         self.assertEqual({call["name"] for call in events["HScript Call"]["calls"]}, {"beatSwitch", "tankShoot"})
+        self.assertTrue(all(call["noopCount"] == 0 and call["portedCount"] == call["count"]
+                            for call in events["HScript Call"]["calls"]))
+        firebrand = self.songs["firebrand"]["difficulties"][0]
+        report = read_json(self.output / self.manifest["report"])
+        chart_report = next(row for row in report["charts"] if row["song"] == "firebrand")
+        source = read_json(PACK / firebrand["source"])
+        self.assertEqual(chart_report["sourceEvents"], source["events"])
+        callbacks = firebrand["scene"]["callbacks"]
+        self.assertEqual(callbacks["sourceSha256"], IMPORTER.stage_scenes.FIREBRAND_STAGE)
+        self.assertEqual(len(callbacks["heads"]), 8)
+        self.assertEqual(len(callbacks["burst"]["animations"]["boom"]["frames"]), 10)
+        self.assertEqual([cue["time"] for cue in firebrand["scene"]["cues"] if cue["kind"] == "sound"],
+                         [event["time"] for event in source["events"]
+                          if event["name"] == "HScript Call" and event["params"] == ["tankShoot", ""]])
         self.assertEqual(len(self.manifest["scripts"]), 31)
         self.assertEqual(self.manifest["title"], "Gumballs")
         self.assertTrue(all(item["status"] == "not-executed" for item in self.manifest["scripts"]))
@@ -1042,7 +1075,7 @@ class SuppliedPackTests(unittest.TestCase):
     def test_all_real_event_families_are_preserved_and_classified(self):
         expected = {"Camera Movement": "native", "Camera Modulo Change": "native",
                     "Play Animation": "native", "Scroll Speed Change": "native",
-                    "BPM Change": "native", "HScript Call": "counted-noop"}
+                    "BPM Change": "native", "HScript Call": "partial-port"}
         found = {}
         for song in self.manifest["songs"]:
             for event in song["difficulties"][0]["eventReport"]:

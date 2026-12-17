@@ -95,6 +95,10 @@ local world = Instance.new("WorldModel")
 world.Parent = stage
 local shades = box(viewport,"Blackout",3,Color3.new())
 local media = box(viewport,"Cinematics",4)
+local notice = text(back,"MediaStatus",9,18)
+notice.Position,notice.Size = UDim2.fromScale(0.1,0.82),UDim2.fromScale(0.8,0.08)
+notice.TextWrapped = true
+notice.Visible = false
 local flare = box(viewport,"Flash",5,ink)
 local topBar, bottomBar = box(viewport,"TopBar",6,Color3.new()),box(viewport,"BottomBar",6,Color3.new())
 bottomBar.AnchorPoint = Vector2.new(0,1)
@@ -246,6 +250,95 @@ local playButton: TextButton
 local currentRoom: Model? = nil
 local templates: {[string]: Model} = {}
 local lights: {BasePart} = {}
+local pilot: any = nil
+
+local function mediaError(message: string)
+    notice.Text=message
+    notice.Visible=true
+    gui:SetAttribute("MediaError",message)
+end
+
+local function clearPilotIntro()
+    if not pilot then return end
+    pilot.active=false
+    if pilot.intro then pilot.intro:Destroy() pilot.intro=nil end
+    if pilot.audio then pilot.audio:Destroy() pilot.audio=nil end
+    table.clear(pilot.pages)
+    gui:SetAttribute("IntroActive",false)
+end
+
+local function clearPilot()
+    clearPilotIntro()
+    pilot=nil
+    for _,name in {"CutsceneFrame","CutscenePage","PreloadedPages"} do gui:SetAttribute(name,nil) end
+end
+
+local function setupPilot(preload: {Instance}, warmup: Frame)
+    local data=track.pilot
+    local clip=data.cutscene
+    assert(clip.version==1 and clip.fps>0 and clip.frameCount>0 and clip.cols>0 and clip.rows>0,"Invalid pilot cutscene")
+    assert(#clip.pages==math.ceil(clip.frameCount/(clip.cols*clip.rows)),"Incomplete cutscene pages")
+    local function resolve(path: string): string
+        local uri=data.assets[path]
+        assert(type(uri)=="string" and uri~="",`Missing pilot media: {path}`)
+        return uri
+    end
+    local state: any={pages={},samples={},active=false,frame=-1}
+    pilot=state
+    state.intro=box(media,"PilotIntro",10,Color3.new())
+    for _,path in clip.pages do
+        local image=picture(state.intro,"Page",resolve(path),1)
+        image.ImageRectSize=Vector2.new(clip.frameSize[1],clip.frameSize[2])
+        image.Visible=false
+        table.insert(state.pages,image)
+        table.insert(preload,image)
+        local sample=picture(warmup,"PageSample",image.Image,1)
+        sample.ImageTransparency=.98
+        table.insert(state.samples,sample)
+    end
+    local skip=text(state.intro,"Skip",2,18,true)
+    skip.Text="Skip intro  [X]"
+    skip.AnchorPoint=Vector2.new(1,1)
+    skip.Position,skip.Size=UDim2.fromScale(.98,.98),UDim2.fromOffset(170,36)
+    skip.Activated:Connect(function()
+        local control=gui:FindFirstChild("Control") :: BindableEvent?
+        if control then control:Fire("Forward") end
+    end)
+    local dialogue=Instance.new("AudioPlayer")
+    state.audio=dialogue
+    dialogue.Name="PilotDialogue"
+    dialogue.Asset=resolve(clip.audio)
+    dialogue.Volume=.48
+    local device=Instance.new("AudioDeviceOutput")
+    device.Parent=dialogue
+    local connection=Instance.new("Wire")
+    connection.SourceInstance,connection.TargetInstance=dialogue,device
+    connection.Parent=device
+    dialogue.Parent=SoundService
+    dialogue.Ended:Connect(function() state.ended=true end)
+    table.insert(preload,dialogue)
+    preroll=clip.durationMs
+end
+
+local function drawPilot()
+    if not pilot then return end
+    if pilot.active and pilot.intro then
+        local clip=track.pilot.cutscene
+        local frame=math.clamp(math.floor(pilot.audio.TimePosition*clip.fps),0,clip.frameCount-1)
+        if frame~=pilot.frame then
+            local cell=frame%(clip.cols*clip.rows)
+            local page=frame//(clip.cols*clip.rows)+1
+            local image=pilot.pages[page]
+            image.ImageRectOffset=Vector2.new((cell%clip.cols)*clip.frameSize[1],(cell//clip.cols)*clip.frameSize[2])
+            image.Visible=true
+            if not image.IsLoaded then return end
+            for index,other in pilot.pages do if index~=page then other.Visible=false end end
+            pilot.frame=frame
+            gui:SetAttribute("CutsceneFrame",frame+1)
+            gui:SetAttribute("CutscenePage",page)
+        end
+    end
+end
 
 local function showRoom(name: string?)
     if name == (currentRoom and currentRoom.Name) then return end
@@ -271,10 +364,16 @@ end
 local function finish()
     if finished then return end
     finished = true
+    clearPilot()
     pos = audio.TimeLength*1000
     for _,pair in film do
-        if pair[1].kind == "video" then pair[2]:Pause() end
-        pair[2].Visible = false
+        if pair[1].kind == "sound" then
+            pair[2]:Stop()
+            pair[2].TimePosition=0
+        else
+            if pair[1].kind == "video" then pair[2]:Pause() end
+            pair[2].Visible = false
+        end
     end
     showRoom(nil)
     viewport.Visible = false
@@ -335,6 +434,16 @@ local function seek(ms: number)
     viewport.Visible=true
     showRoom(get("room",pos,track.scene.room))
     audio.TimePosition=math.max(0,pos/1000)
+    if pilot then
+        if pos<0 and pilot.audio then
+            pilot.active=true
+            pilot.ended=false
+            pilot.audio.TimePosition=(pos+preroll)/1000
+            drawPilot()
+            if not paused then pilot.audio:Play() end
+            gui:SetAttribute("IntroActive",true)
+        else clearPilotIntro() end
+    end
     if not paused and not finished and pos>=0 then audio:Play() end
     judge=1
     while judge<=#track.notes and track.notes[judge][1]<pos-1 do judge+=1 end
@@ -361,6 +470,12 @@ local function loadTrack(id: number, start: number?)
     gui:SetAttribute("Finished",false)
     audio:Stop()
     index=(id-1)%#tracks+1
+    clearPilot()
+    notice.Visible=false
+    gui:SetAttribute("MediaError",nil)
+    gui:SetAttribute("Stopped",false)
+    local previousWarmup=back:FindFirstChild("Warmup")
+    if previousWarmup then previousWarmup:Destroy() end
     track=HttpService:JSONDecode(tracks[index].Value)
     title.Text=`{track.pack}  /  {track.name}  ({track.difficulty})`
     score.Text="Loading recording..."
@@ -397,8 +512,22 @@ local function loadTrack(id: number, start: number?)
     warmup.Position=UDim2.fromScale(.5,.5)
     preroll=0
     for _,cue in track.scene.cues do
+        if track.pilot and cue.preRoll then continue end
         local obj: any
-        if cue.kind=="video" then
+        if cue.kind=="sound" then
+            obj=Instance.new("AudioPlayer")
+            obj.Name="EventSound"
+            obj.Asset=cue.path
+            obj.Looping=cue.loop==true
+            obj.Volume=if cue.muted then 0 else (cue.volume or 1)
+            obj.PlaybackSpeed=cue.rate or 1
+            obj.Parent=media
+            local cueWire=Instance.new("Wire")
+            cueWire.SourceInstance=obj
+            cueWire.TargetInstance=output
+            cueWire.Parent=obj
+            table.insert(preload,obj)
+        elseif cue.kind=="video" then
             obj=Instance.new("VideoFrame")
             obj.Name="Clip"
             obj.Video=cue.path
@@ -425,13 +554,28 @@ local function loadTrack(id: number, start: number?)
                 sample.ImageTransparency=.98
             end
         end
-        obj.Visible=false
+        if cue.kind~="sound" then obj.Visible=false end
         if cue.preRoll then preroll=math.max(preroll,cue["end"]-cue.time) end
         table.insert(film,{cue,obj})
     end
+    if track.pilot then
+        local valid,problem=pcall(setupPilot,preload,warmup)
+        if not valid then
+            clearPilot()
+            preroll=0
+            mediaError(`Pilot media unavailable: {problem}`)
+            warmup:Destroy()
+            return
+        end
+    end
     get=timeline(track)
-    local ok,err=pcall(function() ContentProvider:PreloadAsync(preload) end)
-    local deadline=os.clock()+1
+    local failed=0
+    local ok,err=pcall(function()
+        ContentProvider:PreloadAsync(preload,function(_,status)
+            if status~=Enum.AssetFetchStatus.Success then failed+=1 end
+        end)
+    end)
+    local deadline=os.clock()+(if pilot then 5 else 1)
     local missing=0
     repeat
         missing=0
@@ -441,19 +585,56 @@ local function loadTrack(id: number, start: number?)
         if generation~=session or missing==0 then break end
         RunService.PreRender:Wait()
     until os.clock()>=deadline
+    local preloadedPages=0
+    if generation==session and pilot then
+        for _,sample in pilot.samples do if sample.IsLoaded then preloadedPages+=1 end end
+    end
     warmup:Destroy()
     if generation~=session then return end
-    if not ok then warn(err) end
+    if not ok then warn(err) mediaError("Some media could not load. Playback may be incomplete.") end
     local readyBy=os.clock()+2
     while not audio.IsReady and os.clock()<readyBy do
         RunService.PreRender:Wait()
         if generation~=session then return end
     end
-    if not audio.IsReady then score.Text="Recording unavailable" return end
+    if not audio.IsReady then
+        clearPilotIntro()
+        mediaError("Song audio could not load. Select another song or replay.")
+        return
+    end
+    if pilot then
+        gui:SetAttribute("PreloadedPages",preloadedPages)
+        table.clear(pilot.samples)
+        if preloadedPages~=#track.pilot.cutscene.pages or not pilot.audio.IsReady then
+            clearPilotIntro()
+            preroll=0
+            mediaError("Intro media could not load. Starting the song.")
+        elseif failed>0 or missing>0 then
+            mediaError("Some media could not load. Playback may be incomplete.")
+        end
+    elseif failed>0 or missing>0 then
+        mediaError("Some media could not load. Playback may be incomplete.")
+    end
     for _,pair in film do
         if pair[1].kind=="video" and not pair[2].IsLoaded then missing+=1 end
+        if pair[1].kind=="sound" and not pair[2].IsReady then missing+=1 end
     end
     gui:SetAttribute("PendingMedia",missing)
+    if pilot and pilot.audio then
+        viewport.Visible=true
+        pilot.pages[1].Visible=true
+        local firstPage=pilot.pages[1]
+        local pageDeadline=os.clock()+2
+        while not firstPage.IsLoaded and os.clock()<pageDeadline do
+            RunService.PreRender:Wait()
+            if generation~=session then return end
+        end
+        if not firstPage.IsLoaded then
+            clearPilotIntro()
+            preroll=0
+            mediaError("Intro media could not load. Starting the song.")
+        end
+    end
     paused=false
     viewport.Visible=true
     ready=true
@@ -557,7 +738,19 @@ local function drawMedia(ms: number)
         local start=if cue.preRoll then -preroll else cue.time
         local stop=if cue.preRoll then 0 else cue["end"]
         local active=ms>=start and ms<stop and (not cue.ending or cue.ending==ending) and not (reduced and cue.motion)
-        if cue.kind=="video" then
+        if cue.kind=="sound" then
+            local time=math.max(0,(ms-start)/1000*(cue.rate or 1))
+            if active and obj.IsReady and obj.TimeLength>0 and (cue.loop or time<obj.TimeLength) then
+                if cue.loop then time%=obj.TimeLength end
+                if math.abs(obj.TimePosition-time)>.16 then obj.TimePosition=time end
+                if paused then
+                    if obj.IsPlaying then obj:Stop() end
+                elseif not obj.IsPlaying then obj:Play() end
+            else
+                if obj.IsPlaying then obj:Stop() end
+                obj.TimePosition=0
+            end
+        elseif cue.kind=="video" then
             obj.Visible=active and obj.IsLoaded
             if obj.Visible and obj.TimeLength>0 then
                 local time=(ms-start)/1000*(cue.rate or 1)
@@ -613,6 +806,7 @@ local function draw(ms: number)
     local shake=get("shake",ms,nil)
     if not reduced and shake and shake[1]>ms then x+=math.sin(ms*0.135)*shake[2] y+=math.sin(ms*0.091)*shake[2] end
     local roll=if reduced then 0 else get("camGame.angle",ms,0)
+    drawPilot()
     camera.FieldOfView=math.clamp(35/zoom,20,43)
     camera.CFrame=CFrame.lookAt(Vector3.new(-x*14,5.8+y*4,22),Vector3.new(-x*33,3.95+y*13,0))*CFrame.Angles(0,0,math.rad(roll))
     local light=get("light",ms,0)
@@ -701,6 +895,29 @@ bind("Recover",{key.Space,key.ButtonY},function()
 end,heal)
 
 local function command(action: string, value: (number | string)?)
+    if action=="Replay" or (action=="Pause" and finished and not ready) then loadTrack(index) return end
+    if action=="Stop" then
+        generation+=1
+        ready,finished,paused=false,true,false
+        audio:Stop()
+        audio.TimePosition=0
+        clearPilot()
+        media:ClearAllChildren()
+        table.clear(film)
+        table.clear(images)
+        local warmup=back:FindFirstChild("Warmup")
+        if warmup then warmup:Destroy() end
+        showRoom(nil)
+        viewport.Visible=false
+        notice.Visible=false
+        score.Text="Stopped"
+        playButton.Text="Replay"
+        gui:SetAttribute("Stopped",true)
+        gui:SetAttribute("Finished",true)
+        gui:SetAttribute("Map",nil)
+        gui:SetAttribute("SongMs",0)
+        return
+    end
     if action=="Select" and value then
         local id=if type(value)=="string" then chartIndex[value] else value
         if id and tracks[id] then loadTrack(id) end
@@ -715,18 +932,22 @@ local function command(action: string, value: (number | string)?)
     end
     if not ready then return end
     if action=="Pause" then
-        if finished then paused=false seek(-preroll) return end
+        if finished then
+            if track.pilot then loadTrack(index) else paused=false seek(-preroll) end
+            return
+        end
         paused=not paused
-        if paused then audio:Stop() elseif pos>=0 then audio:Play() end
+        local playing=if pilot and pilot.active then pilot.audio else audio
+        if paused then playing:Stop() elseif (pilot and pilot.active) or pos>=0 then playing:Play() end
     elseif action=="Seek" and type(value)=="number" then seek(value)
     elseif action=="Back" then seek(math.max(0,pos-10000))
     elseif action=="Forward" then seek(if pos<0 then 0 else pos+10000)
     elseif action=="Motion" then reduced=not reduced end
 end
 
-local labels={"Pack","Prev","Next","-10 s","Pause","+10 s","Motion"}
-local actions={"Pack","Prev","Next","Back","Pause","Forward","Motion"}
-local shortcuts={{key.M,key.ButtonX},{key.Q,key.ButtonL1},{key.E,key.ButtonR1},{key.Z,key.ButtonL2},{key.P,key.ButtonB},{key.X,key.ButtonR2},{key.R,key.ButtonL3}}
+local labels={"Pack","Prev","Next","-10 s","Pause","+10 s / Skip","Replay","Stop","Motion"}
+local actions={"Pack","Prev","Next","Back","Pause","Forward","Replay","Stop","Motion"}
+local shortcuts={{key.M,key.ButtonX},{key.Q,key.ButtonL1},{key.E,key.ButtonR1},{key.Z,key.ButtonL2},{key.P,key.ButtonB},{key.X,key.ButtonR2},{},{},{key.R,key.ButtonL3}}
 for i,action in actions do
     local b=text(controls,action,1,14,true)
     b.Text=labels[i]
@@ -752,7 +973,13 @@ end)
 local renderer=RunService.PreRender:Connect(function(dt)
     if not ready or finished then return end
     if not paused then
-        if pos<0 then
+        if pilot and pilot.active then
+            local elapsed=pilot.audio.TimePosition*1000
+            local clip=track.pilot.cutscene
+            if pilot.ended or elapsed>=clip.durationMs or math.floor(elapsed*clip.fps/1000)>=clip.frameCount then
+                seek(0)
+            else pos=elapsed-clip.durationMs end
+        elseif pos<0 then
             pos=math.min(0,pos+dt*1000)
             if pos==0 then audio:Play() end
         else pos=audio.TimePosition*1000 end
@@ -764,6 +991,7 @@ gui.Destroying:Connect(function()
     ready=false
     renderer:Disconnect()
     inputs:Destroy()
+    clearPilot()
     audio:Destroy()
 end)
 local startChart=script:WaitForChild("StartChart") :: StringValue

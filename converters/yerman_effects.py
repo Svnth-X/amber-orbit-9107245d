@@ -284,9 +284,9 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
 
     if H_STAGE_12AM in hashes:
         emit(0, ["Afternight Fade Underlay", 10, 0], ["Set Camera Zoom", _r(0.15 / stage_zoom), 0],
-             zoom_tween(stage_zoom + 0.1, 10, 0, "cubic", "InOut"))
+             zoom_tween(stage_zoom + 0.1, 10, 0, "cube", "InOut"))
         if end_ms > 10000:
-            emit(10000, zoom_tween(stage_zoom, 10, step_at(10000), "cubic", "InOut"))
+            emit(10000, zoom_tween(stage_zoom, 10, step_at(10000), "cube", "InOut"))
 
     if H_CHROMABG in hashes:
         at_step(1, ["Afternight Fade Underlay", 12, 0], zoom_tween(0.55, 15, 1))
@@ -344,7 +344,7 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
     if H_JOSEE in hashes:
         cue(0, VIDEOS["Yeahjoseecutscene1.mp4".lower()][1], "Yeahjoseecutscene1.mp4")
     if H_FUEGOBG in hashes:
-        cue(0, VIDEOS["YUHSTORYBOARD.mp4".lower()][1], "YUHSTORYBOARD.mp4")
+        cue(0, VIDEOS["YUHSTORYBOARD.mp4".lower()][1], "YUHSTORYBOARD.mp4", muted=True)
     if H_NOVABG in hashes:
         when = sms(450)
         if when is not None and 450 <= total_steps:
@@ -403,8 +403,12 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
 
         elif name == "HUD bye bye" and H_HUD_BYE in hashes:
             alpha, duration = _num(a), _num(b)
-            if alpha in (0, 1) and duration is not None and duration >= 0:
-                emit(when, ["Afternight HUD Fade", alpha == 1, _r(duration)])
+            if alpha is not None and 0 <= alpha <= 1 and duration is not None and duration >= 0:
+                if alpha in (0, 1):
+                    emit(when, ["Afternight HUD Fade", alpha == 1, _r(duration)])
+                else:
+                    # Native easing approximates the source quadIn; not exact.
+                    emit(when, ["Afternight Game Alpha", _r(alpha), _r(duration)])
                 consumed.add(index)
 
         elif event.get("name") == "CamZoom Change" and H_CAMZOOM_CHANGE in hashes:
@@ -503,15 +507,14 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 control(when + beat, "")
                 emit(when, ["Codename Camera Zoom",
                             [True, _r((stage_zoom + 0.2) / stage_zoom), "camGame", 4,
-                             "Circular", "InOut", "direct", False], ""])  # one-beat tween, in steps
-                set_zoom(when + beat, 0.625)
+                              "circ", "InOut", "direct", False, _r(0.625 / stage_zoom)], ""])
                 current_zoom = 0.625
                 consumed.add(index)
             elif a == "testZoom" and H_FUEGOBG in hashes:
                 hud_zoom += 0.6525 / 50
                 emit(when,
-                     ["Codename Camera Zoom", [True, _r(0.6525 / stage_zoom), "camGame", 1, "cubic", "Out", "direct", False], ""],
-                     ["Codename Camera Zoom", [True, _r(hud_zoom), "camHUD", 1, "cubic", "Out", "direct", False], ""])
+                     ["Codename Camera Zoom", [True, _r(0.6525 / stage_zoom), "camGame", 1, "cube", "Out", "direct", False], ""],
+                     ["Codename Camera Zoom", [True, _r(hud_zoom), "camHUD", 1, "cube", "Out", "direct", False], ""])
                 consumed.add(index)
             elif a == "killTest" and H_FUEGOBG in hashes:
                 consumed.add(index)  # cancels pending zoom tweens; nothing follows it in-chart
@@ -522,8 +525,8 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 step = step_at(when)
                 control(when, "dad")
                 control(when + 850, "")
-                emit(when, zoom_tween(stage_zoom + 0.1, 0.5, step, "Circular", "InOut"))
-                emit(_r(when, 3) + 500, zoom_tween(stage_zoom, 0.2, step + 4, "Circular", "InOut"))
+                emit(when, zoom_tween(stage_zoom + 0.1, 0.5, step, "circ", "InOut"))
+                emit(_r(when, 3) + 500, zoom_tween(stage_zoom, 0.2, step + 4, "circ", "InOut"))
                 consumed.add(index)
 
     if H_CAMERA_LUA in hashes and H_CHROMABG in hashes and notes:

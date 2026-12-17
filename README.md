@@ -1,15 +1,27 @@
 # PFN Custom FNF Songs
 
-A local Roblox script that plays imported Friday Night Funkin' songs, custom
-3D stage maps and song effects in your own **Project: Afternight** private
-server build. It runs as an ordinary LocalScript inside a place you open
-yourself. There is no external executor, no code injection and no network
-call; only your own imported assets and builds are used. Use only audio,
-images and builds you have the rights to use.
+A local player for imported Friday Night Funkin' songs, custom 3D stage maps
+and song effects. It has two parts that run differently.
+
+- **Live game:** [`runtime/fnfmodtest_loader.luau`](runtime/README.md) runs
+  through Frost, a third-party executor, inside the live **Project:
+  Afternight** client (place `13042495892`). It reads packs from the Frost
+  workspace with `readfile` and `getcustomasset`, hooks the game's client
+  code, and blocks outgoing remote calls while an imported song runs. That
+  block is not a guarantee of network silence.
+- **Studio:** `build/PFNStagePlayer.luau` is an ordinary LocalScript for
+  rehearsing charts and stages in Roblox Studio, with no executor.
+
+Use only audio, images and builds you have the rights to use.
 
 The [offline converter](converters/codename_to_afn.py) imports Codename and
 Psych Engine charts. See [camera and event delivery](runtime/README.md#camera-and-event-delivery)
 for the timing rules, supported effects, and example turns.
+
+The current live loader is 1.5.10; the latest converter is 1.8.10. The
+[per-difficulty fidelity inventory](docs/FIDELITY_AUDIT.md) records all 113
+charts, including source hashes, note types, event routes and remaining gaps.
+Named live checks and deployment records are in [HANDOFF.md](HANDOFF.md).
 
 ## Stage rehearsal in Roblox Studio
 

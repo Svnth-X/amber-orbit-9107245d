@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 from mutagen import File
@@ -59,10 +60,18 @@ def rows(song, absolute=False):
 def verify(source, pack, manifest):
     files = {a["sha256"]: a for a in manifest["provenance"]["files"]}
     verified_media = set()
+    verified_cutscenes = set()
     audio = set()
     totals = Counter(songs=len(manifest["songs"]))
     late, late_notes, late_media = {}, {}, {}
     for song in manifest["songs"]:
+        presentation = song.get("presentation")
+        if isinstance(presentation, dict):
+            for sprite in presentation.get("sprites", []):
+                sprite_path = pack_file(pack, sprite["path"])
+                with Image.open(sprite_path) as image:
+                    image.verify()
+                totals["spriteSongs"] += 1
         for diff in song["difficulties"]:
             path = pack_file(pack, diff["chart"])
             raw = pack_file(source, diff["source"])
@@ -94,11 +103,31 @@ def verify(source, pack, manifest):
                 late[diff["chart"]] = beyond
             scene = diff["scene"]
             for cue in scene["cues"]:
-                if not 0 <= cue["time"] < cue["end"] or cue["kind"] not in ("image", "video"):
+                if not 0 <= cue["time"] < cue["end"] or cue["kind"] not in ("image", "video", "sound"):
                     raise ValueError(f"Invalid cue in {path}: {cue}")
                 if not cue.get("preRoll") and cue["time"] >= duration:
                     late_media.setdefault(diff["chart"], []).append({"path": cue["path"], "startMs": cue["time"],
                                                                      "recordingMs": round(duration, 3)})
+                if cue.get("cutscene"):
+                    cutscene_rel = cue["cutscene"]
+                    if cutscene_rel not in verified_cutscenes:
+                        clip = json.loads(pack_file(pack, cutscene_rel).read_bytes())
+                        if clip.get("version") != 1 or min(clip["fps"], clip["durationMs"], clip["frameCount"],
+                                                          clip["cols"], clip["rows"], *clip["frameSize"]) <= 0:
+                            raise ValueError(f"Invalid cutscene manifest {cutscene_rel}")
+                        cells = clip["cols"] * clip["rows"]
+                        if len(clip["pages"]) != (clip["frameCount"] + cells - 1) // cells:
+                            raise ValueError(f"Incomplete cutscene pages in {cutscene_rel}")
+                        for page_rel in [*clip["pages"], clip["audio"]]:
+                            page = pack_file(pack, page_rel)
+                            if page.suffix.lower() == ".png":
+                                with Image.open(page) as image:
+                                    if max(image.size) > 1024:
+                                        raise ValueError(f"Cutscene image exceeds 1024 pixels: {page}")
+                                    image.verify()
+                            elif page.stat().st_size <= 0:
+                                raise ValueError(f"Empty cutscene audio: {page}")
+                        verified_cutscenes.add(cutscene_rel)
                 if cue["path"] in verified_media:
                     continue
                 asset = pack_file(pack, cue["path"])
@@ -112,12 +141,26 @@ def verify(source, pack, manifest):
                 else:
                     entry = files.get(digest(asset))
                     if not entry or digest(pack_file(source, entry["path"])) != entry["sha256"]:
-                        raise ValueError(f"Video differs from the supplied file: {asset}")
+                        raise ValueError(f"Media differs from the supplied file: {asset}")
                 verified_media.add(cue["path"])
+                if cue["kind"] == "video":
+                    totals["cutsceneCues"] += 1
             totals.update(charts=1, notes=notes.total(), holds=sum(n for (_, _, _, length, _), n in notes.items() if length),
                           camera=len(turns), effects=sum(len(g) for _, g in out["events"]),
                           swaps=len(diff["scene"].get("changes", [])), media=len(diff["scene"]["cues"]),
                           videos=sum(c["kind"] == "video" for c in diff["scene"]["cues"]))
+    countdowns = [manifest.get("countdown"), *(song.get("countdown") for song in manifest["songs"])]
+    for countdown in countdowns:
+        if not isinstance(countdown, dict):
+            continue
+        for group in ("steps", "sounds"):
+            for key, rel in countdown.get(group, {}).items():
+                if group == "steps" and key == "three" and rel == "":
+                    continue
+                if not pack_file(pack, rel).is_file():
+                    raise ValueError(f"Missing countdown asset: {rel}")
+                totals["countdownAssets"] += 1
+    totals["cutscenes"] = len(verified_cutscenes)
     return {**totals, "audioFiles": len(audio), "mediaFiles": len(verified_media),
             "trailingCues": late, "notesBeyondRecording": late_notes, "mediaBeyondRecording": late_media,
             "missingAudio": [w["song"] for w in manifest["warnings"] if w["code"] == "psych-no-audio"]}
@@ -139,6 +182,35 @@ def install_asset(path: Path, content: Path | None):
         if digest(target) != key:
             raise ValueError(f"Different bytes at {target}")
     return "rbxasset://" + relative.as_posix()
+
+
+def pilot_media(content: Path | None):
+    root = BUILD / "pilot"
+    cutscene = json.loads((root / "cutscene/cutscene.json").read_bytes())
+    if cutscene.get("version") != 1 or min(cutscene["fps"], cutscene["durationMs"], cutscene["frameCount"],
+                                            cutscene["cols"], cutscene["rows"], *cutscene["frameSize"]) <= 0:
+        raise ValueError("Invalid pilot cutscene manifest")
+    cells = cutscene["cols"] * cutscene["rows"]
+    if len(cutscene["pages"]) != (cutscene["frameCount"] + cells - 1) // cells:
+        raise ValueError("Incomplete pilot cutscene pages")
+    paths = set(cutscene["pages"])
+    paths.add(cutscene["audio"])
+    assets, sizes = {}, {}
+    for relative in sorted(paths):
+        path = pack_file(root, relative)
+        if path.suffix == ".png":
+            with Image.open(path) as image:
+                if max(image.size) > 1024:
+                    raise ValueError(f"Pilot image exceeds 1024 pixels: {relative}")
+                sizes[relative] = list(image.size)
+        assets[relative] = install_asset(path, content)
+    return {"cutscene": cutscene, "assets": assets, "sizes": sizes}
+
+
+def attach_pilot(tracks, content):
+    for track in tracks:
+        if track["id"].startswith("gameoverse/game-guardians/"):
+            track["pilot"] = pilot_media(content)
 
 
 def export_sets(pack, song, diff, rooms, definitions, content):
@@ -267,7 +339,11 @@ def room_data(model):
             decal = next((d for d in part if d.get("class") == "Decal"), None)
             light = next((d for d in part if d.get("class") == "PointLight"), None)
             if decal is not None:
-                fields.append(decal.findtext("Properties/Content[@name='Texture']/url"))
+                texture = (decal.findtext("Properties/Content[@name='Texture']/url")
+                           or decal.findtext("Properties/Content[@name='TextureContent']/uri"))
+                if not texture:
+                    raise ValueError(f"Missing stage texture in {fields[0]}")
+                fields.append(texture)
             if light is not None:
                 if decal is None:
                     fields.append("nil")
@@ -395,9 +471,34 @@ def main():
     parser.add_argument("--studio", type=Path, help="RobloxStudioBeta.exe to use for local media")
     parser.add_argument("--maps", action="store_true", help="Export the stage library without installing Studio media")
     parser.add_argument("--output", type=Path, default=BUILD / "StageRehearsal.rbxlx")
+    parser.add_argument("--refresh-pilot", action="store_true", help="Update the existing Studio place with the pilot exports")
     args = parser.parse_args()
     if args.studio and (args.studio.name != "RobloxStudioBeta.exe" or not args.studio.is_file()):
         parser.error("--studio expects an installed RobloxStudioBeta.exe")
+    if args.refresh_pilot:
+        if not args.studio:
+            parser.error("--refresh-pilot requires --studio")
+        place = ET.parse(args.output)
+        player = next(entry for entry in place.iter("Item") if entry.get("class") == "LocalScript"
+                      and entry.findtext("Properties/string[@name='Name']") == "PFNStagePlayer")
+        entries = [entry for entry in player.iter("Item") if entry.get("class") == "StringValue"
+                   and entry.findtext("Properties/string[@name='Name']", "").startswith("Track")]
+        tracks = [json.loads(entry.findtext("Properties/string[@name='Value']")) for entry in entries]
+        attach_pilot(tracks, args.studio.parent / "content")
+        player.find("Properties/ProtectedString[@name='Source']").text = (ROOT / "runtime/StageRehearsal.client.luau").read_text(encoding="utf8")
+        for entry, track in zip(entries, tracks):
+            entry.find("Properties/string[@name='Value']").text = json.dumps(track, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        place.write(args.output, encoding="utf-8")
+        model = ET.Element("roblox", version="4")
+        model.append(player)
+        ET.ElementTree(model).write(args.output.with_name("PFNStagePlayer.rbxmx"), encoding="utf-8")
+        rooms = {entry.findtext("Properties/string[@name='Name']"): SimpleNamespace(model=entry)
+                 for folder in player if folder.get("class") == "Folder"
+                 and folder.findtext("Properties/string[@name='Name']") == "StageMaps"
+                 for entry in folder if entry.get("class") == "Model"}
+        emit_luau(tracks, rooms, args.output.with_name("PFNStagePlayer.luau"))
+        print(f"Updated pilot media in {args.output}; retained {len(tracks)} charts and {len(rooms)} maps")
+        return
     tracks, report, rooms, definitions, index = [], {}, {}, {}, []
     content = args.studio.parent / "content" if args.studio else None
     arrows = {}
@@ -460,6 +561,7 @@ def main():
         (BUILD / "StageMaps/index.json").write_text(json.dumps(index, indent=2) + "\n",encoding="utf8")
         print(f"Exported {len(rooms)} maps, {sum(room.count for room in rooms.values())} parts")
     if tracks:
+        attach_pilot(tracks, content)
         make_place(tracks, rooms, args.output, args.output.with_name("PFNStagePlayer.rbxmx"))
         print(f"Wrote {len(tracks)} charts to {args.output}")
         size = emit_luau(tracks, rooms, args.output.with_name("PFNStagePlayer.luau"))

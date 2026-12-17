@@ -8,22 +8,28 @@ from pathlib import PurePosixPath
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from . import yen_effects, yerman_effects
+    from . import sprite_frames, yen_effects, yerman_effects
 else:
-    import yen_effects, yerman_effects
+    import sprite_frames, yen_effects, yerman_effects
 
 PIBBY_EVENTS = "733cc927454892e05fb953e3abd2b460218336dcdaa97d3d87de773b854bc551"
+FIREBRAND_STAGE = "801d1675de4e616bd5296b8765798bb98395177f7e1f57a99517af6080b64c5b"
 FOREST = "0df560baab849f9678978ae7818aa4957f0eb6daf5942f5c33dcfbedd199e56f"
 CUSTARD = "f1908b5994ad38c5b3ff522ac29a0cbc6395d45a34a5946e30de8236e91bb240"
 SHATAN = "dcef85b6e992225fc190627791656967ca117594528a48fb88039d0b1cc48575"
 STATIC = "5847df7663fb018e70db2ba42a55468aacac0e4554f942946ff268439f77c9b2"
+H_AHHA_EVENT = "20ff3105a0a2efd6fb4771f0048366cc736a8cd05cbbabf92a460cca2ae09bb3"
+H_SPEEDZ_STAGE = "edba9a3a8cd4f9d43299f921187d430b4580ef2464acf088f73fc824adad7c7b"
+H_ANGELA_EVENT = "462570c6bd4aba1ee79cc163468e906172898e4da8ff272ac7217e1aae64c26c"
+H_UNANGELA_EVENT = "5b35720e395d638fcff5edd498b3f4ca18e571438f4c715f12d27057219dc681"
+H_CRYPBG3_STAGE = "2409ea9f3011ff09c166b1e8bd6fb3155ca076f047096de875a4b3f7aa6e7c16"
 HIDE_LEFT = {
     FOREST, yerman_effects.H_IZZBG,
     "aa389c1331b2e3a02e60585e85461290e8e7a9d5632c24b529c25c31d1181314",
     "28c6ffd781a7e5da4a9937370c0651fcdf9572246609c28f74968605d2da6171",
     "f6f36f1bfad7f777948992f13835815739868af9a0a60fee8f73839dc654d16b",
     "1f3384d37f7dcfba49b15e05ad3fa9a6e53be401c4fcb2c5dc632d261a9c8082",
-    "2409ea9f3011ff09c166b1e8bd6fb3155ca076f047096de875a4b3f7aa6e7c16",
+    H_CRYPBG3_STAGE,
 }
 
 
@@ -159,21 +165,58 @@ def _frame(src, entry):
     return frame.rotate(90, expand=True) if entry.get("rotated") == "true" else frame
 
 
-def _sheet(path, sources):
+def _frame_order(name):
+    stem = name.rstrip("0123456789")
+    digits = name[len(stem):]
+    return (stem.casefold(), int(digits) if digits else -1, name.casefold())
+
+
+def _canvas_frame(src, entry):
+    from PIL import Image
+
+    crop = _frame(src, entry)
+    width = int(float(entry.get("frameWidth") or entry.get("width")))
+    height = int(float(entry.get("frameHeight") or entry.get("height")))
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid sprite canvas dimensions")
+    canvas = Image.new("RGBA", (width, height))
+    canvas.paste(crop, (-int(float(entry.get("frameX") or 0)), -int(float(entry.get("frameY") or 0))))
+    return canvas
+
+
+def _sheet(path, sources, prefix=None):
     from PIL import Image, ImageOps
 
     frames = _xml(path.with_suffix(".xml"), sources).findall("SubTexture")
-    if not 1 <= len(frames) <= 36:
+    if prefix is None:
+        if not 1 <= len(frames) <= 36:
+            raise ValueError(f"Invalid frame count in {path}")
+        cols = math.ceil(math.sqrt(len(frames)))
+        with Image.open(path) as src:
+            first = _frame(src, frames[0])
+            first.thumbnail((2048 // cols, 2048 // cols), Image.Resampling.LANCZOS)
+            w, h = first.size
+            sheet = Image.new("RGBA", (w*cols, h*math.ceil(len(frames)/cols)))
+            for i, frame in enumerate(frames):
+                cell = ImageOps.pad(_frame(src, frame), (w, h), method=Image.Resampling.LANCZOS)
+                sheet.paste(cell, (i%cols*w, i//cols*h))
+        return _png(sheet), [w, h, cols, len(frames)]
+    frames = [frame for frame in frames
+              if str(frame.get("name") or "").casefold().startswith(prefix.casefold())]
+    frames.sort(key=lambda frame: _frame_order(str(frame.get("name") or "")))
+    if not 1 <= len(frames) <= 256:
         raise ValueError(f"Invalid frame count in {path}")
     cols = math.ceil(math.sqrt(len(frames)))
+    width = max(int(float(frame.get("frameWidth") or frame.get("width"))) for frame in frames)
+    height = max(int(float(frame.get("frameHeight") or frame.get("height"))) for frame in frames)
+    bound = 2048 // cols
+    scale = min(1.0, bound / width, bound / height)
+    w, h = max(1, round(width * scale)), max(1, round(height * scale))
+    sheet = Image.new("RGBA", (w * cols, h * math.ceil(len(frames) / cols)))
     with Image.open(path) as src:
-        first = _frame(src, frames[0])
-        first.thumbnail((2048 // cols, 2048 // cols), Image.Resampling.LANCZOS)
-        w, h = first.size
-        sheet = Image.new("RGBA", (w*cols, h*math.ceil(len(frames)/cols)))
         for i, frame in enumerate(frames):
-            cell = ImageOps.pad(_frame(src, frame), (w, h), method=Image.Resampling.LANCZOS)
-            sheet.paste(cell, (i%cols*w, i//cols*h))
+            cell = ImageOps.pad(_canvas_frame(src, frame), (w, h), method=Image.Resampling.LANCZOS)
+            sheet.paste(cell, (i % cols * w, i // cols * h))
     return _png(sheet), [w, h, cols, len(frames)]
 
 
@@ -190,7 +233,7 @@ GUMBALL_LAYERS = {
 }
 
 
-def gumball_scene(root, stage, artifacts, sources):
+def gumball_scene(root, stage, artifacts, sources, events=()):
     from PIL import Image
 
     xml = _xml(root / "data/stages" / f"{stage}.xml", sources)
@@ -211,7 +254,35 @@ def gumball_scene(root, stage, artifacts, sources):
             src.thumbnail((1280, 960), Image.Resampling.LANCZOS)
             artifacts[dest] = _png(src.convert("RGBA"))
         layers.append({"path": dest, "rect": rect})
-    return {"color": "#181825", "layers": layers, "cues": []}
+    scene = {"color": "#181825", "layers": layers, "cues": []}
+    script = root / "data/stages/tank.hx"
+    if stage == "tank" and script.is_file() and sources.add(script)["sha256"] == FIREBRAND_STAGE:
+        art = root / "images/stages/tank"
+        heads = []
+        atlas = _xml(art / "stupidma.xml", sources)
+        sources.add(art / "stupidma.png")
+        with Image.open(art / "stupidma.png") as sheet:
+            for index, frame in enumerate(atlas.findall("SubTexture")):
+                dest = f"Assets/StageCallbacks/Firebrand/head_{index}.png"
+                artifacts[dest] = _png(_frame(sheet, frame))
+                heads.append(dest)
+        frames = [frame.attrib for frame in _xml(art / "boom.xml", sources).findall("SubTexture")]
+        sources.add(art / "boom.png")
+        burst = sprite_frames.character(art / "boom.png", frames,
+            [{"anim": "boom", "name": "boom", "fps": 24}],
+            "Assets/StageCallbacks/Firebrand/boom", artifacts, _png)
+        sound = root / "sounds/gun.ogg"
+        dest = "Assets/StageCallbacks/Firebrand/gun.ogg"
+        artifacts[dest] = (sound, sources.add(sound))
+        from mutagen import File
+        duration = File(sound).info.length * 1000
+        for event in events:
+            if event["name"] == "HScript Call" and event["params"] == ["tankShoot", ""]:
+                scene["cues"].append({"time": event["time"], "end": event["time"] + duration,
+                                      "kind": "sound", "path": dest})
+        scene["callbacks"] = {"kind": "firebrand", "sourceSha256": FIREBRAND_STAGE,
+                              "heads": heads, "burst": burst}
+    return scene
 
 
 def build(pack, root, song_id, stage, cues, artifacts, sources, warnings):
@@ -264,9 +335,15 @@ def build(pack, root, song_id, stage, cues, artifacts, sources, warnings):
             continue
         entry = sources.add(path)
         if "fps" in cue or "frame" in cue:
-            if dest not in sheets:
-                artifacts[dest], sheets[dest] = _sheet(path, sources)
-            cue = {**cue, "sheet": sheets[dest]}
+            prefix = cue.get("sheetPrefix")
+            sheet_dest = dest
+            if prefix:
+                sheet_dest = dest[:-4] + f"-{prefix}.png" if dest.endswith(".png") else f"{dest}-{prefix}"
+            if sheet_dest not in sheets:
+                artifacts[sheet_dest], sheets[sheet_dest] = _sheet(path, sources, prefix)
+            cue = {key: value for key, value in cue.items() if key != "sheetPrefix"}
+            cue["sheet"] = sheets[sheet_dest]
+            dest = sheet_dest
         else:
             artifacts[dest] = (path, entry)
         scene["cues"].append({**cue, "path": dest})
@@ -314,12 +391,18 @@ MOVIES = {
 }
 
 
-def extra_cues(hashes, step_ms, events, duration):
+def extra_cues(hashes, step_ms, events, duration, *, stage_zoom=1):
     cues = []
 
     def image(name, start, end, **props):
         if end > start:
             cues.append({"time": start, "end": end, "kind": "image", "path": f"images/{name}.png", **props})
+
+    def stage_image(name, start, end, *, rect, **props):
+        x, y, width, height = rect
+        image(name, start, end,
+              rect=[0.5 + (x - 0.5) * stage_zoom, 0.5 + (y - 0.5) * stage_zoom,
+                    width * stage_zoom, height * stage_zoom], **props)
 
     for script, (name, beat, length) in MOVIES.items():
         if script in hashes:
@@ -329,10 +412,10 @@ def extra_cues(hashes, step_ms, events, duration):
     if SHATAN in hashes:
         image("shatan/satan", 0, step_ms(256), fadeIn=20000, zoomMs=30000)
     if "d43d47a37215e47bbce54e699ec90df6966945ca7ad600b6aff3ee5864676436" in hashes:
-        for event in events:
+        for index, event in enumerate(events):
             params = event["params"]
             if event["name"] == "Image Flash" and params and params[0] in ("cricket", "shwardeath"):
-                image(params[0], event["time"], duration)
+                image(params[0], event["time"], duration, sourceEventIndex=index)
     if FOREST in hashes:
         image("dayforest/text", 0, step_ms(32), rect=[.477,.014,.393,.07])
         for start in (608,1120):
@@ -363,4 +446,9 @@ def extra_cues(hashes, step_ms, events, duration):
         steps = (2176,2180,2182,2184,2188,2192)
         for i, (start, stop) in enumerate(zip(steps, steps[1:])):
             image("stages/asylum/endgame", step_ms(start), step_ms(stop), frame=i)
+    if H_AHHA_EVENT in hashes and H_SPEEDZ_STAGE in hashes:
+        for index, event in enumerate(events):
+            if event["name"] == "ahha":
+                stage_image("stages/speedz/ahha", event["time"], duration, fps=24, sheetPrefix="ahha",
+                            rect=[0.59375, 0.069444, 0.703125, 0.486111], sourceEventIndex=index)
     return cues

@@ -1,8 +1,102 @@
 # Local Codename and Psych pack loader for Afternight
 
-Loader 1.3.2 adds custom stage maps, mid-song map swaps, cue placement and
-opacity, a hidden floor under the solo spots, and softer room lighting. The
-standalone Studio player is documented in the [stage rehearsal section](../README.md#stage-rehearsal-in-roblox-studio).
+Loader 1.6.0 includes the polished Studio map library: 89 individually lit 3D
+maps across 18 palettes, plus the four Aire sprite-only placeholder entries.
+It reads the lighting profiles stored on the models, preserves authored colors,
+shadows and lamps, and supports the larger model files. All 113 chart routes
+and 62 timed map changes retain their existing times.
+
+The scenery adapter follows the saved Studio `StageLook` behavior for Ena's
+floating polygons, Fracture bursts, GuardianRed rifts, Philly windows, Shelixir
+lanterns, Mesmerized portals and Firebrand's eight kiln lights. Lighting changes
+use the song clock. Reduced motion keeps decorative motion and pulses steady.
+Stop restores captured lighting, post effects and atmosphere settings.
+
+The models were exported from the saved `build/StageRehearsalFull.rbxlx` without
+rebuilding the Studio place. Use `tools/export_studio_maps.py` for future exports
+and `tools/deploy_stage_maps.py` to promote an export with backups and hash checks.
+`build/live-deployment-1.6.0.json` records this promotion; all pack, chart and audio
+files were left unchanged. Loader 1.6.0 is installed in all 14 live categories.
+
+Verification passed 174 automated tests, model loading for all 93 entries,
+248 runtime boundary samples across 62 map changes, reduced-motion checks on
+seven reactive maps and focused 2x playback checks for Backrooms, Ena, Paco,
+Mesmerized, Shelixir and Firebrand. These are model/state and sampled playback
+checks, not full playthroughs of every map. Evidence is under
+`build/stage-upgrade-1.6.0-*-verification.json`.
+
+The loader also plays converted video cues as PNG frame sheets with OGG audio,
+imports source countdowns and Frenemy credit cards, and presents Aire Muerto
+with its original sprites on a black screen. It prepares avatars and media
+before Start and fits custom overlays to the current viewport.
+
+Converter 1.8.10 removes Bullshit's three incorrect whole-game fades. The
+original section callbacks tint characters and fade a stage backdrop; they
+do not hide normal-play notes or HUD. Character silhouettes, backdrop
+tweens and bloom remain unported and carry `stage-silhouette-unported`.
+Intentional source note fades and fractional-opacity cues retain their
+existing routes. The source comparison and limits are in [HANDOFF.md](../HANDOFF.md).
+
+The checked 1.5.10 playback results are tied to
+`build/deployed-fnfmodtest_loader-1.5.10.luau`, the saved deployed source.
+Those earlier playback checks apply to the saved 1.5.10 source. The later map
+integration was authorized separately and is archived at
+`build/deployed-fnfmodtest_loader-1.6.0.luau`; its checks are listed above.
+`build/note-visibility-1.5.10-summary.json` records Bullshit's natural ending,
+replay and normal-speed opacity checks, Verbalase's 30% cue and cleanup.
+The normal-speed record contains sampled state; no Bullshit screenshot was saved.
+
+Converter 1.8.9 fixes Friedrice's stuck black intro by placing the initial
+blackout at song start, followed by the eight-second reveal at step 1.
+Afternight can reorder equal-time events, so placing both cues at step 1
+allowed the blackout to cancel the reveal. Loader 1.5.9 retains the existing
+native fade handling; its runtime change is the release version only.
+The final natural-end, replay and interrupted-fade checks all restored the
+selector and cleared both fade layers. Full transparency was first observed
+at 8.19 and 8.24 song seconds. The source's `cubeOut` easing remains a native
+approximation. See [HANDOFF.md](../HANDOFF.md) for the records and observer limits.
+
+Aire Muerto's eight `Play Animation` cues use the local sprite clock once,
+preserving source order. Special animations retain their last frame until
+another note or animation cue replaces them; idle-suffix events select the
+exported `idle` or `idle-alt` animation. Temporary visible samples warm the
+sprite sheets before playback, then are removed before the actors appear.
+
+Cutscene, image-cue and Firebrand callback preloading warms the actual playback
+images in a temporary 3-pixel container. A cloned sample could report loaded
+while the playback image remained unready. Loader 1.5.7 restores each image's
+parent, layout and visibility after warming and retains the readiness deadline
+and timeout counts. Reflejo's 24 intro pages and Firebrand's 11 callback images
+passed the focused live checks; this does not establish readiness for every clip.
+
+Mesmerized's four event sounds now play on the song clock, and its `onBeat`
+events restart idle tracks without interrupting singing. Yen's trail event
+creates temporary tinted afterimages. Alternate idle events use an imported
+sprite animation or a compatible track on the selected 3D avatar; missing
+tracks are reported as unsupported. Beat-zoom properties retain their enable,
+frequency and strength settings.
+An empty Mesmerized `onBeat` value disables beat-idle until a later enable cue.
+
+Character sprites are exclusive to Aire Muerto. Other packs use 3D avatars;
+Yerman's Angela and Sofia character overlays are intentionally omitted.
+Yerman's `ahha` lettering retains its source frames and retrigger timing,
+scaled by the source stage zoom around the viewport center. The original
+stage camera following is not reproduced.
+The empty source `Health Bar Transition.lua` is reported as `source-noop`.
+Unknown properties and events remain visible in the compatibility report.
+
+Shelixir includes its source eight-second intro fade. The `Blammed Lights`
+map darkening and avatar highlights use fresh state for each local song,
+so they work on replay. Cleanup removes the effect and restores the
+previous event handler.
+
+Game Guardians uses its 3D `StageMaps` room (`GuardianStage` -> `GuardianRed`)
+with a pre-song cutscene overlay. The sibling `pilot/cutscene/` folder still
+supplies its intro; the 2D `PFNPilotStage` overlay is not used. Stage models
+load from the game UI as well as the executor
+(see [loader 1.4.2](#stage-model-loading-from-the-game-ui-loader-142)). The
+standalone Studio player is documented in the
+[stage rehearsal section](../README.md#stage-rehearsal-in-roblox-studio).
 
 `fnfmodtest_loader.luau` adds the imported Codename pack as a **PFN Custom
 Songs** category in Afternight's native song selector and plays the selected
@@ -82,8 +176,8 @@ loader.uninstall("FrenemySongs")          -- remove one pack; uninstall() remove
    literals, rejected at ≥190,000 source chars) plus Song/Mod folders under
    ReplicatedStorage, narrowly patches client `require` for that
    ModuleScript only, installs a temporary local `PFNCountdown` asset under
-   `PlayerGui.__AssetContainer` (countdown-GF step images + 3/2/1/Go sounds
-   when the manifest carries them), and loads with modcharts/gimmicks
+    `PlayerGui.__AssetContainer` (source step images + 3/2/1/Go sounds
+    when the manifest carries them), and loads with modcharts/gimmicks
    disabled **with that stage** so Afternight's Singleplayer/camera/bot path
    is used. `loadSong` sets `stageRemote` from the stage's `Hits` remote,
    but the active namecall guard blocks/counts sends such as SongLoaded/
@@ -110,6 +204,48 @@ keys (`NetworkFunctions`+`songIds`, `loadedSong`+`inSong`,
 `getgc` DataManager found by its `GetData`/`SetData` shape. Preflight rejects
 the wrong place, non-idle/non-empty pools, a playing song player, foreign
 registry/category slots, and missing executor APIs.
+
+## Converted video audio and countdowns (loader 1.5.1)
+
+The 14 rebuilt packs contain 29 video cues referencing 24 converted clips.
+Each cue uses its `cutscene` manifest for PNG frame sheets and an OGG track.
+Song-time cues wait until the song clock reaches their start; pre-roll cues
+play before Start. Audio seeks with the cue and stops when it ends. A source
+cue's mute setting is preserved.
+
+The offline audio comparison found seven clips with audible source sound,
+twelve with silent source soundtracks, and five without an audio stream.
+All seven audible tracks survived conversion. Silence in the other seventeen
+matches the source. The measurements are in `build/video-audio-audit.json`;
+they establish conversion fidelity, not live playback for every clip.
+Shelixir's and Bl3h's converted audio were checked live through their cue
+boundaries. Bl3h also confirmed that its audio stays stopped during the native
+countdown and starts after song zero.
+
+Countdown selection checks the song override first, then the pack default,
+then Afternight's native countdown. Source songs that skip the countdown keep
+that behavior. Static Ready/Set/Go art uses a sound-only first beat, then Ready,
+Set and Go with the remaining three sounds. The four-frame Gumballs countdown
+retains its separate mapping. Kora's final mapping and preload counts were
+checked live; Mesmerized verified the native fallback.
+
+Loader 1.5.2 prepares the built-in `Friday Night Funkin'` countdown before
+enabling the local-song network guard. It retries the native asset request
+directly when a previous blocked request left AssetReplicator's queue pending.
+This fixes Mesmerized failing to load when the countdown was absent from the
+client cache. Custom countdowns also prepare this fallback; an unavailable
+native countdown produces `countdown-unavailable` for songs that need it.
+Cleanup preserves cached game assets and restores any temporary registry
+countdown override.
+
+`lastReport.countdown` identifies the selected countdown, and
+`lastReport.countdownPreload` reports image and sound readiness.
+`lastReport.nativeCountdownReady` reports whether the native fallback is cached;
+`lastReport.nativeCountdownError` records preparation failures.
+`lastReport.avatarPreload` records appearance readiness and rig-asset preload
+results. `lastReport.stageScene` includes converted page/sound preload counts
+and cue errors. Stop removes temporary media/countdown assets and restores
+the previous gameplay settings before reopening the solo selector.
 
 ## Solo board and bot avatars
 
@@ -179,7 +315,69 @@ Verified live on 2026-12-15: Chickensandwich (generic room) and Scream
 left the character standing, the hologram visible, and `Map`/`Shop` back in
 Workspace.
 
+### Stage model loading from the game UI (loader 1.4.2)
+
+`game:GetObjects` (which backs `LoadLocalAsset`) requires RobloxScript
+capability, so a song started from Afternight's own selector runs on the game
+thread (thread identity 2) where `GetObjects` fails with `The current thread
+cannot call 'LoadLocalAsset' (lacking capability RobloxScript)`. Earlier
+executor-triggered tests hid this because the executor thread could load the
+model. Loader 1.4.2 wraps model asset loading in `atAssetIdentity`: it switches
+to the executor identity captured when the loader was loaded (falling back to
+8), then restores the previous identity afterwards. This applies to both the
+opening room and timed map swaps, and still fails soft if the map cannot load.
+
+Verified live on 2026-12-16 by calling `play("mesmerized", {difficulty =
+"Mesmerized"})` on thread identity 2: `CloudDoors` presented with
+`stageScene={present=true, map="CloudDoors", parts=36, bgChanges=4,
+changesTotal=0, cuesTotal=0}`, `workspace.PFNCustomSongsStage/CloudDoors` was a
+Model, and a screenshot showed the 3D room. `stop()` returned `phase=idle` and
+removed the stage folder.
+
+### Gameoverse 3D map and cutscene (loader 1.4.1)
+
+Game Guardians uses the same 3D `StageMaps` rooms as the other imported
+songs: `GuardianStage`, switching to `GuardianRed` at 188571.429 ms per
+`StageMaps/index.json`. The sibling `pilot/` folder supplies only
+`pilot/cutscene/cutscene.json` and its pages/dialogue audio; `pilot/stage/`
+is ignored. The loader keeps the 3D room visible, shows `PFNPilotIntro` over
+it before Start, supports Skip (`X`, R2 or the Skip button), then starts the
+song. Missing cutscene assets show the notice and start the song directly
+without blocking the 3D map. `PFNPilotStage` is no longer created.
+
+Verified live on 2026-12-16: intro preloaded 16/16 pages, was visible for
+its 6293 ms run (frame 95/page 16 at natural end), then the song played with
+`stageScene.present=true`, `map=GuardianStage`, `parts=43`,
+`changesTotal=1`, and no `PFNPilotStage` GUI. `stop()` restored the lobby and
+removed the stage folder and pilot GUIs. The Studio rehearsal player
+(`runtime/StageRehearsal.client.luau` / `build/StageRehearsalFull.rbxlx`) was
+updated to keep the 3D `ViewportFrame` room and overlay only the cutscene.
+
 ## Camera and event delivery
+
+Converter 1.8.7 emits native Flixel easing names for camera zoom tweens:
+`cubeIn`/`cubeOut`/`cubeInOut` and `circInOut`. The earlier `cubic*` and
+`CircularInOut` spellings fell back to linear interpolation in Afternight.
+The cubic correction affects Friedrice, 12am and Yuh; the circular correction
+affects Yuh and Bl3h. Camera observation must fetch the current table through
+`globals.getCamera("camGame")` or `globals.getCamera("camHUD")` for each song.
+Afternight replaces those tables between songs, so a retained `globals.camGame`
+reference can produce unchanged samples from a previous run.
+
+Yuh's `zoomIn` source resets its default zoom after the tween completes.
+Converter 1.8.8 carries that final default in an optional ninth zoom parameter;
+loader 1.5.8 applies it after the native tween's final write. A separately
+scheduled reset could run too early and be overwritten. Completion listeners
+belong to that run, are invalidated by a newer zoom, and are disconnected on
+cleanup; the original native event handler is restored afterward.
+
+Focused 1.5.8 checks cover Yuh playback/replay with the completion reset,
+Lágrimas' sprite/video containers at wide, square and portrait window sizes,
+and Izzy Song's night-to-day map lighting followed by exact captured-state
+restoration on Stop. See the named records and limits in [HANDOFF.md](../HANDOFF.md).
+Frost's native portrait capture returned white; the retained desktop capture
+shows the rendered sprite and native notes/HUD. Other subtitle/credit layouts
+and room-specific lighting choices remain in [TODO.md](../TODO.md).
 
 Rebuild older charts to get these changes. Each difficulty's manifest
 `stats.cameraCues` and `stats.nativeEffects` count scheduled cues. Runtime
@@ -268,10 +466,13 @@ charts preserve note timing, but health can fall faster than in either mod.
 | `game-guardians` (Normal) | BF at 9.6 s, Dad at 10.286 s. Tempo drops to 140 BPM at 76.114 s and returns to 175 at 106.971 s. The first set of bars runs from 76.971 to 107.657 s. |
 
 ### Other local callbacks
-- **HScript Call**: whitelist only — `beatSwitch("0".."4")` and
-  `tankShoot("")` are counted no-ops (no Afternight stage port exists without
-  imported stage assets). Input is never evaluated; anything else is counted
-  unsupported.
+- **HScript Call**: Firebrand's reviewed callback assets enable
+  `beatSwitch("0".."4")` crowd-head modes and `tankShoot("")` burst art,
+  gun sound and opponent displacement/return. The live check observed all
+  five modes, nine switches, both shots and all ten burst frames. The selected
+  3D avatar has no original tank `die`/`walk`/`idle` clips, so this remains a
+  partial port. Without the reviewed stage assets these calls remain counted
+  no-ops. Other calls are unsupported; source HScript is never evaluated.
 - **Health**: timing-derived approximation of the pack-wide script — when
   song position crosses an opponent note head, drain 0.03 via the engine's
   direct health setter while health > 0.2, unless the opponent icon is `sans`.
@@ -288,7 +489,7 @@ charts preserve note timing, but health can fall faster than in either mod.
   first-frame crops with the pack's 3/2/1/Go sounds, not the animated
   sprite). Afternight supplies the animation rigs. The [Solo avatar update](#solo-board-and-bot-avatars)
   dresses blank bots using Roblox avatars.
-  Firebrand's tank callbacks remain counted no-ops until stage support exists.
+  Firebrand's crowd/burst/movement adaptation does not import the tank's rig clips.
 - Selector preview audio is local: install attaches each imported song's
   Inst/Voices (or split stems) as `Content` on the registry entry that
   Afternight's native preview reads by display title, so selecting a

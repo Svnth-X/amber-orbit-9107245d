@@ -22,6 +22,7 @@ import configparser
 import hashlib
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -34,14 +35,14 @@ from collections import Counter, defaultdict
 from typing import Any, NamedTuple
 
 if __name__ == "__main__" and not __package__:
-    import psych_shortpacks, stahen_effects, yen_effects, yerman_effects, stage_scenes
+    import cutscene_convert, psych_shortpacks, stahen_effects, yen_effects, yerman_effects, stage_scenes
 else:
-    from converters import psych_shortpacks, stahen_effects, yen_effects, yerman_effects, stage_scenes
+    from converters import cutscene_convert, psych_shortpacks, stahen_effects, yen_effects, yerman_effects, stage_scenes
 
 
 SCHEMA = "pfn-mod/1"
 CONVERTER = "codename_to_afn.py"
-CONVERTER_VERSION = "1.6.0"
+CONVERTER_VERSION = "1.8.10"
 OWNERSHIP_FILE = ".pfn-codename-import.json"
 SCRIPT_EXTENSIONS = {".hx", ".hxs", ".hscript", ".lua", ".stahen"}
 # Recognize only the exact camera behaviours reviewed in these packs. A file
@@ -51,8 +52,11 @@ FRENEMY_CENTER_SHA256 = "76d178eac3e9482b379d40b58ec51609f1bc6696b0c0ae2f484106e
 PIBBY_EVENTS_SHA256 = stage_scenes.PIBBY_EVENTS
 PIBBY_INTRO_SHA256 = "181051ed487492456fa7ef08816c04ad73815f6e62c579bc5abd4624c9f58d24"
 GAMEOVERSE_EFFECTS_SHA256 = "354e862275ceb765216e2b6667ee919eb862b97b7f8d931d641214622c823d56"
+SHELIXIR_INTRO_SHA256 = "9b7b4c148108e6e4b42de36bf54a35c52bb671e75d87195d22fbf354488b64d6"
 MIKU_RECORDING_SHA256 = "2644bb8a74d323de00af01c7d68c7847bbb5a592981c52f5f7cb7571a3a64593"
 MESMERIZED_STAGE_SHA256 = "f3110daf84aabeace9ffdb6017b55cf3fb336dca544628bf2293b322fc2abb68"
+MESMERIZED_DANCE_SHA256 = "22c4c226add334124b75b3a8ad3f4c3436ad603622c6e4d922b73b34e68d100c"
+YEN_TRAIL_SHA256 = "8ed090027e624f8910ecf18a0cc4ce61e83bd47a8f0a6756d2b26833a4559b44"
 STAGE_ZOOM_FIXES = {
     MESMERIZED_STAGE_SHA256: 0.9,
     "7dc440648ef945a538f1c1298664a740b2eb80389be3f5d8decab0b63c1aa689": 0.5,
@@ -116,7 +120,7 @@ PSYCH_APPROXIMATIONS = {
     "NEW Add Camera Zoom": "Game and HUD zoom pulses approximate the source shader.",
     "ModchartBounce": "The HUD bounces on each beat. Separate icon motion depends on the active HUD.",
     "Cinematics": "Underlay bars and a HUD fade keep the note lanes visible.",
-    "Set Property": "Only camGame.alpha 0/1 is translated to a black stage underlay.",
+    "Set Property": "Reviewed properties control stage alpha, beat pulses and decay. Source camera offsets are adapted to native 3D camera anchors at 100 pixels per stud.",
     "Camera Switch": "The stage fades to black. The Miku version also fades the HUD.",
     "Cinematics (With HUD)": "Underlay bars follow the source height and duration. The original bar color is omitted.",
     "Hide_HealthBar": "Hides the HUD as a group.",
@@ -132,13 +136,17 @@ PSYCH_APPROXIMATIONS = {
     "PopUp": "A one-second underlay flash marks the fading sprite.",
     "HUD Bounce": "Samples the alternating back-out tilt. The HUD zoom follows the original beat strength.",
     "NewBounceHUD": "Samples the half-beat vertical tweens on both the note lanes and the HUD.",
+    "ahha": "Source animation and retriggers use a centered overlay with the source stage zoom; stage-camera following is not reproduced.",
 }
 PSYCH_LOCAL = {
-    "Frenemy Song Credit": "Local title and artist card.",
+    "Frenemy Song Credit": "Per-song paper art with artist, charter and coder credits.",
     "Change Character": "Health icon only, subject to available character and icon assets.",
     "minecraftChat": "Local chat overlay.", "clearChat": "Clear the local chat overlay.",
     "Image Flash": "White flash approximation without the source sprite.",
     "Bluescreen": "Blue overlay.", "creditsMC": "Local now-playing text.",
+    "Alt Idle Animation": "Source sprites select the requested idle; 3D avatars require a matching idle track.",
+    "onBeat": "Restarts idle tracks on each beat while enabled; singing and action tracks keep playing.",
+    "Toggle Trail": "Five tinted 3D afterimages sampled every 50 ms approximate the source sprite trail; additive blending is unavailable.",
 }
 CODENAME_EFFECTS = {
     "Camera Modulo Change": "Codename Camera Bop", "Add Camera Zoom": "Add Camera Zoom",
@@ -309,7 +317,8 @@ def _bpm_parameter(params: list, where: str) -> int | float:
     return _number(bpm, f"{where}.params[0]", positive=True)
 
 
-def _event_report(events: list[dict], deliveries: dict[str, Counter], *, psych: bool) -> list[dict]:
+def _event_report(events: list[dict], deliveries: dict[str, Counter], *, psych: bool,
+                  stage_calls: bool = False) -> list[dict]:
     groups: dict[str, list] = defaultdict(list)
     for event in events:
         groups[event["name"]].append(event)
@@ -328,13 +337,15 @@ def _event_report(events: list[dict], deliveries: dict[str, Counter], *, psych: 
             for call, callback_items in sorted(callbacks.items()):
                 supported = sum(_supported_script_call(item["params"]) for item in callback_items)
                 supported_total += supported
-                calls.append({"name": call, "count": len(callback_items), "noopCount": supported,
+                calls.append({"name": call, "count": len(callback_items), "noopCount": 0 if stage_calls else supported,
+                              "portedCount": supported if stage_calls else 0,
                               "unsupportedCount": len(callback_items) - supported,
-                              "status": "counted-noop" if supported else "unsupported"})
-            row.update(status="counted-noop" if supported_total == len(items) else
+                              "status": ("partial-port" if stage_calls else "counted-noop") if supported else "unsupported"})
+            row.update(status=("partial-port" if stage_calls else "counted-noop") if supported_total == len(items) else
                        "partial-port" if supported_total else "unsupported",
                        delivery="pfnEvents", portTarget="local-runtime",
-                       reason="The loader counts known callbacks without executing their stage scripts.",
+                        reason=("Reviewed crowd beat modes, burst art, gun sound and 3D opponent return; original tank-character animations require a matching rig."
+                                if stage_calls else "The loader counts known callbacks without executing their stage scripts."),
                        calls=calls)
         elif "song.camEvents" in routes or "song.events" in routes or "bpmChanges" in routes:
             status = "partial-port" if routes["unsupported"] or routes["pfnEvents"] or name in PSYCH_APPROXIMATIONS else "native"
@@ -343,8 +354,12 @@ def _event_report(events: list[dict], deliveries: dict[str, Counter], *, psych: 
                 row["reason"] = "Playback requires a compatible animation on the selected character."
             elif name in PSYCH_APPROXIMATIONS:
                 row["reason"] = PSYCH_APPROXIMATIONS[name]
-        elif psych and name in PSYCH_LOCAL:
-            row.update(status="partial-port" if name in {"Change Character", "Image Flash"} else "supported-port",
+        elif psych and name == "Play Animation" and routes["pfnEvents"]:
+            row.update(status="partial-port" if routes["unsupported"] else "supported-port",
+                       delivery="pfnEvents", portTarget="local-runtime",
+                       reason="Routes to the imported sprite animation on the local song clock.")
+        elif psych and name in PSYCH_LOCAL and routes["pfnEvents"]:
+            row.update(status="partial-port" if name in {"Change Character", "Image Flash", "Alt Idle Animation", "onBeat", "Toggle Trail"} else "supported-port",
                        delivery="pfnEvents", portTarget="local-runtime", reason=PSYCH_LOCAL[name])
         elif routes["ignored"] and name.strip():
             row.update(status="ignored", delivery="report", reason="The supplied handler compares the event name case-sensitively and ignores this spelling.")
@@ -362,6 +377,30 @@ def _supported_script_call(params: list) -> bool:
         (params[0] == "beatSwitch" and params[1] in {"0", "1", "2", "3", "4"})
         or (params[0] == "tankShoot" and params[1] == "")
     )
+
+
+def _psych_beat_property(params: list, state: dict) -> list | None:
+    prop, value = (params + ["", ""])[:2]
+    updated = dict(state)
+    if prop == "camZooming":
+        if type(value) is not bool and value not in ("true", "false"):
+            return None
+        updated["enabled"] = value is True or value == "true"
+    elif prop == "beatsPerZoom":
+        beats = _numeric_arg(value)
+        if beats is None or beats < 1 or beats % 1 or not math.isfinite(beats * 4):
+            return None
+        updated["beats"] = beats
+    elif prop == "camZoomingMult":
+        multiplier = _numeric_arg(value)
+        if multiplier is None or not 0 <= multiplier <= 10:
+            return None
+        updated["multiplier"] = multiplier
+    else:
+        return None
+    state.update(updated)
+    return ["Codename Camera Bop", [state["beats"] * 4,
+            state["multiplier"] if state["enabled"] else 0], ""]
 
 
 def _merge_events(embedded: list[dict], external: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -393,12 +432,14 @@ def _numeric_arg(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _camera_turns(cues: dict) -> list[dict]:
+def _camera_turns(cues: dict, dropped: list | None = None) -> list[dict]:
     # The native camera queue sorts only by time. Resolve simultaneous targets
     # here, then avoid restarting the pan on an unchanged subject and offset.
     turns = []
     for time, cue in sorted(cues.items()):
         if turns and (turns[-1]["Target"], turns[-1].get("Position")) == (cue["Target"], cue.get("Position")):
+            if dropped is not None:
+                dropped.append(time)
             continue
         turns.append({"StrumTime": time, **cue})
     return turns
@@ -485,9 +526,11 @@ def _psych_pan(params: list, bpm: float) -> dict | None:
 
 
 def _psych_camera(sections: list[_PsychSection], controls: list[dict], fixed_center: bool,
-                  stage_zoom: float, effects: dict) -> list[dict]:
+                  stage_zoom: float, effects: dict, *, pan_report: dict | None = None) -> list[dict]:
     """Track section ownership through temporary overrides, including silent sections."""
     if fixed_center:
+        if pan_report is not None:
+            pan_report.setdefault("superseded", []).extend(controls)
         return [{"StrumTime": 0, "Target": 2}]
     boundaries = {s.time: (i, s.target) for i, s in enumerate(sections)}
     commands = defaultdict(list)
@@ -497,9 +540,12 @@ def _psych_camera(sections: list[_PsychSection], controls: list[dict], fixed_cen
     held = None
     reset_at = None
     zoom_override = False
+    offsets = {target: {"X": 0, "Y": 0} for target in (0, 1, 2)}
+    held_position = None
     for time in sorted(boundaries.keys() | commands.keys()):
         zoom = None
         pan = None
+        pan_source = None
         speed = None
         if time in boundaries:
             index, target = boundaries[time]
@@ -507,31 +553,63 @@ def _psych_camera(sections: list[_PsychSection], controls: list[dict], fixed_cen
                 held, reset_at = None, None
                 if zoom_override:
                     zoom, zoom_override = 1, False
+        def discard_pan():
+            nonlocal pan, pan_source
+            if pan_source is not None:
+                if pan_report is not None:
+                    pan_report.setdefault("superseded", []).append(pan_source)
+                pan, pan_source = None, None
+
         for event in commands[time]:
             name = event["name"]
             first, second = (event["params"] + ["", ""])[:2]
+            if name == "camera_offset":
+                offsets[first][second] = event["params"][2]
+                continue
+            if name != "camera_target":
+                held_position = None
             reset_at = None
             amount = None
-            pan = None
             if name == "Duet Cam":
+                discard_pan()
                 held = 2 if held is None or second not in ("", None) else None
                 amount = _numeric_arg(first) if held is not None else None
             elif name == "Cam Both":
+                discard_pan()
                 held = 2
                 reset_at = index + max(1, math.ceil(_numeric_arg(first) or 1))
                 amount = _numeric_arg(second)
             elif name == "camera_target":
                 # The source releases its override on *any* other token (x, u, ...).
                 held = {"dad": 0, "bf": 1, "gf": 2, "all": 2}.get(str(first).strip().lower())
-                if second == "snap":
+                held_position = None
+                if held is not None and "position" in event:
+                    held_position = {axis: offsets[held][axis] + event["position"].get(axis, 0)
+                                     for axis in ("X", "Y")}
+                if "pan" in event:
+                    discard_pan()
+                    pan = dict(event["pan"])
+                    pan_source = event
+                    speed = 1
+                elif second == "snap":
+                    discard_pan()
                     pan = {"Target": target if held is None else held, "Easing": "Instant"}
+                    pan_source = event
                 else:
+                    # A speed-only target confirms its subject. Keep a same-time
+                    # tween to that subject; a conflicting or released target
+                    # must not inherit the tween's pan.
+                    if pan is not None and held != pan["Target"]:
+                        discard_pan()
                     speed = _numeric_arg(second)
             elif name == "camera tween":
+                discard_pan()
                 pan = event["pan"]
+                pan_source = event
                 held = pan["Target"]
                 speed = 1  # Afternight multiplies the tween's elapsed time by cameraSpeed.
             else:  # Psych's absolute 2D coordinates have no stage-independent 3D equivalent.
+                discard_pan()
                 held = 2 if _numeric_arg(first) is not None or _numeric_arg(second) is not None else None
             if amount is not None and amount > 0:
                 zoom, zoom_override = amount / stage_zoom, True
@@ -541,8 +619,20 @@ def _psych_camera(sections: list[_PsychSection], controls: list[dict], fixed_cen
             effects[time].append(["Set Camera Zoom", zoom, 0])
         if speed is not None and speed > 0:
             effects[time].append(["Set Property", "camGame.cameraSpeed", speed])
-        cues[time] = pan or {"Target": target if held is None else held}
-    return _camera_turns(cues)
+        cue = dict(pan) if pan else {"Target": target if held is None else held}
+        position = held_position if held is not None and held_position is not None else offsets[cue["Target"]]
+        if any(position.values()):
+            cue["Position"] = dict(position)
+        cues[time] = cue
+        if pan_report is not None and pan_source is not None:
+            pan_report.setdefault("owners", {})[time] = pan_source
+    dropped: list = []
+    turns = _camera_turns(cues, dropped)
+    if pan_report is not None:
+        owners = pan_report.get("owners", {})
+        pan_report["dropped"] = [owners[time] for time in dropped if time in owners]
+        pan_report.setdefault("superseded", [])
+    return turns
 
 
 def _psych_effect(name: str, params: list, stage_zoom: float, bpm: float) -> list | None:
@@ -795,7 +885,8 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
                     fixed_center: bool = False, line_types: list[int] | None = None,
                     bpm: float = 0, linear_pan: bool = False, scripted_effects: list | None = None,
                     scripts: set[str] | None = None, handled: set[int] | None = None,
-                    camera_controls: list | None = None, position_origin: tuple[int, int] | None = None) -> tuple[dict, list, list]:
+                    camera_controls: list | None = None, position_origin: tuple[int, int] | None = None,
+                    sprite_animations: bool = False) -> tuple[dict, list, list]:
     psych = sections is not None
     scripts = scripts or set()
     reviewed = {name for name, digest in CUSTOM_HANDLERS.items() if digest in scripts}
@@ -810,13 +901,27 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
         controls.extend([{"time": 0, "name": "camera_target", "params": ["all", ""]},
                          {"time": 2000, "name": "camera_target", "params": ["", ""]}])
     cues = {}
+    camera_owners: dict = {}
+    source_controls: set[int] = set()
+
+    def own_camera_cue(cue_time, name, index):
+        # A later cue at the same timestamp supersedes the earlier source
+        # event (last wins); move its delivery from native to superseded.
+        previous = camera_owners.get(cue_time)
+        if previous is not None:
+            deliveries[previous[1]]["song.camEvents"] -= 1
+            deliveries[previous[1]]["superseded"] += 1
+        camera_owners[cue_time] = (index, name)
+
     bounce_start = None
     motions = defaultdict(list)
     for time, effect in scripted_effects or []:
         effects[time].append(effect)
     reverse_end = None
+    beat_properties = {"enabled": True, "beats": 4, "multiplier": 1}
     if not psych:
         cues[0] = {"Target": 2 if position_origin else line_types[0]}
+        camera_owners[0] = None
     for index, event in enumerate(events):
         time, name, params = event["time"], event["name"], event["params"]
         routes = deliveries[name]
@@ -834,6 +939,7 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
                 continue
             dx, dy = x - position_origin[0], y - position_origin[1]
             cue = _codename_camera([2, *params[2:6], dx, dy], [0, 1, 2], bpm, False)
+            own_camera_cue(time, name, index)
             cues[time] = cue
             routes["song.camEvents"] += 1
         elif not psych and name == "Camera Flash" and len(params) == 4:
@@ -857,6 +963,7 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
             if cue is None:
                 routes["unsupported"] += 1
             else:
+                own_camera_cue(time, name, index)
                 cues[time] = cue
                 routes["song.camEvents"] += 1
         elif psych and name in PSYCH_CAMERA:
@@ -867,6 +974,7 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
                     continue
                 event = {**event, "pan": pan}
             controls.append(event)
+            source_controls.add(id(event))
             routes["song.camEvents"] += 1
         elif psych and name == "ModchartBounce":
             mode = str(params[0]).strip().lower() if params else ""
@@ -880,6 +988,34 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
                 routes["unsupported"] += 1
         elif psych and name == "CInematics (with HUD)" and "Cinematics (With HUD)" in reviewed:
             routes["ignored"] += 1
+        elif psych and name in {"onBeat", "Toggle Trail"}:
+            required_hash = MESMERIZED_DANCE_SHA256 if name == "onBeat" else YEN_TRAIL_SHA256
+            a, b = (params + ["", ""])[:2]
+            valid = a in ("true", "false", "") if name == "onBeat" else all(
+                v == "" or _numeric_arg(v) is not None for v in (a, b))
+            if required_hash in scripts and valid:
+                local_events.append({**event, "name": "PFN Beat Idle" if name == "onBeat" else "PFN Character Trail"})
+                routes["pfnEvents"] += 1
+            else:
+                routes["unsupported"] += 1
+        elif psych and name == "Set Property" and params and params[0] == "camZoomingDecay":
+            decay = _numeric_arg(params[1]) if len(params) > 1 else None
+            if decay is None or not 0 <= decay <= 10:
+                routes["unsupported"] += 1
+            else:
+                effects[time].extend([["Set Property", f"{camera}.zoomSpeed", decay]
+                                      for camera in ("camGame", "camHUD")])
+                routes["song.events"] += 1
+        elif psych and name == "Set Property" and params and params[0] in {"camZooming", "beatsPerZoom", "camZoomingMult"}:
+            effect = _psych_beat_property(params, beat_properties)
+            if effect is None:
+                routes["unsupported"] += 1
+            else:
+                effects[time].append(effect)
+                routes["song.events"] += 1
+        elif not psych and name == "HScript Call" and stage_scenes.FIREBRAND_STAGE in scripts and _supported_script_call(params):
+            local_events.append({**event, "name": "PFN Stage Call"})
+            routes["pfnEvents"] += 1
         elif psych and name in reviewed:
             a, b = ("" if v is None else str(v) for v in (params + ["", ""])[:2])
             if name in MOTION_EVENTS:
@@ -897,6 +1033,13 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
                 routes["song.events"] += 1
             else:
                 routes["unsupported"] += 1
+        elif psych and sprite_animations and name == "Play Animation":
+            effect = _psych_effect(name, params, stage_zoom, _section_at(sections, time).bpm)
+            if effect is None:
+                routes["unsupported"] += 1
+            else:
+                local_events.append({**event, "params": effect[1:]})
+                routes["pfnEvents"] += 1
         elif name in (PSYCH_EFFECTS if psych else CODENAME_EFFECTS):
             effect = (_psych_effect(name, params, stage_zoom, _section_at(sections, time).bpm) if psych else
                       _codename_effect(name, params, line_types))
@@ -926,14 +1069,32 @@ def _compile_events(events: list[dict], *, sections: list[_PsychSection] | None 
                 elapsed += stop - start
             deliveries[name]["song.events"] += 1
     if psych:
-        turns = _psych_camera(sections, controls, fixed_center, stage_zoom, effects)
+        pan_report: dict = {"superseded": [], "owners": {}, "dropped": []}
+        turns = _psych_camera(sections, controls, fixed_center, stage_zoom, effects, pan_report=pan_report)
+        for control in pan_report["superseded"]:
+            if id(control) in source_controls:
+                deliveries[control["name"]]["song.camEvents"] -= 1
+                deliveries[control["name"]]["superseded"] += 1
+        for control in pan_report["dropped"]:
+            if id(control) in source_controls:
+                deliveries[control["name"]]["song.camEvents"] -= 1
+                deliveries[control["name"]]["coalesced"] += 1
     elif position_origin:
         # A second tween to the same destination interrupts the first at its current position.
         turns = [{"StrumTime": time, **cue} for time, cue in sorted(cues.items())]
     else:
-        turns = _camera_turns(cues)
+        dropped_times: list = []
+        turns = _camera_turns(cues, dropped_times)
+        for dropped_time in dropped_times:
+            owner = camera_owners.get(dropped_time)
+            if owner is not None:
+                deliveries[owner[1]]["song.camEvents"] -= 1
+                deliveries[owner[1]]["coalesced"] += 1
+    for counter in deliveries.values():
+        for key in [key for key, value in counter.items() if not value]:
+            del counter[key]
     native = {"camEvents": turns, "events": [[time, group] for time, group in sorted(effects.items())]}
-    report = _event_report(events, deliveries, psych=psych)
+    report = _event_report(events, deliveries, psych=psych, stage_calls=stage_scenes.FIREBRAND_STAGE in scripts)
     if handled:
         adapted = {events[i]["name"] for i in handled}
         for row in report:
@@ -1005,7 +1166,8 @@ def _sections(notes: list[list], events: list[dict], bpm: Any, measure: Any,
 def convert_chart(data: dict, metadata: dict, *, song_id: str | None = None,
                   title: str | None = None, source: str = "<chart>",
                   extra_events: list | None = None, linear_pan: bool = False,
-                  position_origin: tuple[int, int] | None = None) -> tuple[dict, dict]:
+                  position_origin: tuple[int, int] | None = None,
+                  script_hashes: set[str] | None = None) -> tuple[dict, dict]:
     """Convert one chart without I/O. metadata is the required sibling meta.json.
 
     Only the first two strumlines are playable (one type 0 and one type 1,
@@ -1100,7 +1262,8 @@ def convert_chart(data: dict, metadata: dict, *, song_id: str | None = None,
             bpm = change["bpm"]
     sections, duration = _sections(notes, events, bpm, measure, changes)
     native, local, event_report = _compile_events(events, bpm=bpm, linear_pan=linear_pan,
-                                                  position_origin=position_origin,
+                                                   position_origin=position_origin,
+                                                   scripts=script_hashes,
                                                   line_types=[line["type"] for line in lines])
     chart = {
         "song": {"song": song_id, "title": title, "bpm": bpm, "speed": speed,
@@ -1119,6 +1282,12 @@ def convert_chart(data: dict, metadata: dict, *, song_id: str | None = None,
         warnings.append({"code": "stacked-notes", "message": "Same-lane simultaneous notes were preserved; native Afternight may coalesce them."})
     if duplicates["exactEvents"]:
         warnings.append({"code": "duplicate-events", "message": "See sourceEvents for all copies. Identical camera turns are combined for playback."})
+    superseded = sum((row.get("deliveries") or {}).get("superseded", 0) for row in event_report)
+    if superseded:
+        warnings.append({"code": "camera-superseded", "message": f"{superseded} camera event(s) were superseded by a later event at the same timestamp; see eventReport deliveries."})
+    coalesced = sum((row.get("deliveries") or {}).get("coalesced", 0) for row in event_report)
+    if coalesced:
+        warnings.append({"code": "camera-coalesced", "message": f"{coalesced} camera event(s) repeated the current target and offset and were combined for playback; see eventReport deliveries."})
     if any(count > 1 for count in Counter(change["startTime"] for change in changes).values()):
         warnings.append({"code": "simultaneous-bpm-changes", "message": "All BPM events are preserved; the last event at a timestamp sets the following section tempo."})
     if "bpm" in data and data["bpm"] != source_bpm:
@@ -1490,6 +1659,331 @@ def _afternight_countdown_xml(text: str) -> str:
     return text
 
 
+def _lua_unescape(value: str) -> str:
+    return re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t", "r": "\r"}.get(m.group(1), m.group(1)), value)
+
+
+def _frenemy_credit_tables(script_path: Path) -> dict[str, dict[str, str]]:
+    """Read the per-song credit tables from the Frenemy event script as data."""
+    text = script_path.read_text(encoding="utf-8-sig", errors="replace")
+    credits: dict[str, dict[str, str]] = {}
+    for variable, key in (("artistCredit", "artists"), ("charterCredit", "charters"), ("coderCredit", "coders")):
+        match = re.search(r"\b" + re.escape(variable) + r"\s*=\s*\{", text)
+        if match is None:
+            continue
+        end = text.find("}", match.end())
+        if end < 0:
+            continue
+        body = text[match.end():end]
+        for entry in re.finditer(r'\[\s*"([^"]+)"\s*\]\s*=\s*"((?:[^"\\]|\\.)*)"', body):
+            song = entry.group(1).strip().casefold()
+            credits.setdefault(song, {})[key] = _lua_unescape(entry.group(2))
+    return credits
+
+
+def _attach_converted_cutscenes(catalog: list[dict], artifacts: dict, warnings: list[dict]) -> None:
+    """Convert each referenced MP4 once into bounded PNG pages + OGG audio."""
+    converted: dict[str, str] = {}
+    used_names: set[str] = set()
+    for song in catalog:
+        for difficulty in song.get("difficulties", []):
+            scene = difficulty.get("scene")
+            if not isinstance(scene, dict):
+                continue
+            for cue in scene.get("cues", []):
+                if not isinstance(cue, dict) or cue.get("kind") != "video":
+                    continue
+                source_rel = cue.get("path")
+                if not isinstance(source_rel, str) or not source_rel:
+                    continue
+                if source_rel in converted:
+                    cue["cutscene"] = converted[source_rel]
+                    continue
+                entry = artifacts.get(source_rel)
+                source_file = entry[0] if isinstance(entry, tuple) and len(entry) == 2 else None
+                if source_file is None or not Path(source_file).is_file():
+                    warnings.append({"code": "missing-video", "message": f"Video cue {source_rel} has no source file to convert."})
+                    continue
+                stem = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(source_rel).stem).strip("_") or "clip"
+                name, suffix = stem, 2
+                while name.casefold() in used_names:
+                    name = f"{stem}-{suffix}"
+                    suffix += 1
+                used_names.add(name.casefold())
+                folder = f"Assets/Cutscenes/{name}"
+                with tempfile.TemporaryDirectory(prefix="pfn-cutscene-") as work:
+                    work_root = Path(work)
+                    try:
+                        clip, _, _ = cutscene_convert.convert_video(source_file, work_root)
+                    except Exception as exc:
+                        _fail(str(source_file), f"cutscene conversion failed: {exc}")
+                    raw_pages = list(clip["pages"])
+                    for raw_page in raw_pages:
+                        page_name = PurePosixPath(raw_page).name
+                        artifacts[f"{folder}/{page_name}"] = (work_root / raw_page).read_bytes()
+                    audio_name = PurePosixPath(clip["audio"]).name
+                    artifacts[f"{folder}/{audio_name}"] = (work_root / clip["audio"]).read_bytes()
+                    clip["pages"] = [f"{folder}/{PurePosixPath(page).name}" for page in raw_pages]
+                    clip["audio"] = f"{folder}/{audio_name}"
+                    clip["source"] = source_rel
+                    manifest_rel = f"{folder}/cutscene.json"
+                    artifacts[manifest_rel] = _json_bytes(clip)
+                converted[source_rel] = manifest_rel
+                cue["cutscene"] = manifest_rel
+
+
+# Songs whose source scripts set skipCountdown and never show the pack countdown.
+# Values are pack-relative script paths kept as provenance in the manifest.
+COUNTDOWN_SKIP_SCRIPTS = {
+    "aire": {"*": "scripts/camGameWhite.lua"},
+    "otherfloor": {"chickensandwich": "data/chickensandwich/SkipCountdown.lua"},
+    "yen": {
+        "asylum": "data/asylum/scripts/ui.hx",
+        "deadair70l": "data/deadair70L/script.lua",
+        "furdevil": "data/furdevil/Middle.hx",
+        "mens-finale": "data/mens-finale/script.hx",
+        "raevejagt": "data/raevejagt/script.lua",
+        "sebone-conditioning": "data/sebone-conditioning/scripts/scream.lua",
+    },
+    "yerman": {
+        "12am": "stages/12am.hx",
+        "contrast": "data/contrast/contrast.lua",
+        "crypwalk": "stages/crypbg3.lua",
+        "dogshi": "stages/secter0.lua",
+        "faith": "data/faith/faith.lua",
+        "hope": "data/hope/hope.lua",
+        "mono": "stages/chromabg.lua",
+        "nova": "stages/novabg.hx",
+        "salesday": "stages/cgbg.hx",
+        "yuh": "stages/fuegobg.lua",
+        "yuno": "data/yuno/yuno.lua",
+    },
+    "frenemy": {
+        "shatan": "data/Shatan/shatanScript.lua",
+        "shatanr": "data/Shatanr/shatanScript.lua",
+        "shelixir": "data/shelixir/script.lua",
+        "shelixirr": "data/shelixirr/script.lua",
+    },
+    "blueballed": {"*": "data/blueballed/Intro.lua"},
+    "game-guardians": {"*": "data/game-guardians/countdown.lua"},
+    "stalker-a-idol-miku-mix": {"*": "data/Stalker-a-Idol-miku-mix/skipCountdown.lua"},
+}
+COUNTDOWN_STEP_FILES = (("three", None), ("two", "ready.png"), ("one", "set.png"), ("go", "go.png"))
+COUNTDOWN_SOUND_FILES = (("three", "intro3.ogg"), ("two", "intro2.ogg"),
+                         ("one", "intro1.ogg"), ("go", "introgo.ogg"))
+
+
+def _walk_dirs_with_files(base: Path, names: tuple[str, ...]) -> list[Path]:
+    wanted = {name.casefold() for name in names}
+    found: list[Path] = []
+    for directory, _subdirs, files in os.walk(base):
+        if wanted <= {name.casefold() for name in files}:
+            found.append(Path(directory))
+    return found
+
+
+def _pick_countdown_dir(base: Path, names: tuple[str, ...], *, images: bool) -> Path | None:
+    best: tuple[int, str, Path] | None = None
+    for directory in _walk_dirs_with_files(base, names):
+        rel = directory.relative_to(base)
+        parts = [part.casefold() for part in rel.parts]
+        score = 0
+        if images:
+            if len(parts) >= 2 and parts[-2:] == ["images", "game"]:
+                score += 100
+            elif parts and parts[-1] == "images":
+                score += 90
+            elif "images" in parts:
+                score += 20
+            if "shared" in parts:
+                score += 15
+            # Pixel stage UI art is a variant, not the pack default countdown.
+            if "stages" in parts or "ui" in parts:
+                score -= 60
+        else:
+            if parts and parts[-1] == "sounds":
+                score += 90
+            elif len(parts) >= 2 and parts[-2] == "sounds":
+                score += 40
+            if "shared" in parts:
+                score += 15
+        score -= len(parts)
+        key = (-score, rel.as_posix().casefold())
+        if best is None or key < (best[0], best[1]):
+            best = (-score, rel.as_posix().casefold(), directory)
+    return best[2] if best is not None else None
+
+
+def _file_ci(directory: Path, name: str) -> Path | None:
+    wanted = name.casefold()
+    for child in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
+        if child.is_file() and child.name.casefold() == wanted:
+            return child
+    return None
+
+
+def _stage_static_countdown(search_root: Path, artifacts: dict, sources: _Sources) -> dict | None:
+    """Stage ready/set/go art + intro1/2/3/Go sounds as Afternight countdown steps."""
+    image_dir = _pick_countdown_dir(search_root, tuple(name for _, name in COUNTDOWN_STEP_FILES if name), images=True)
+    sound_dir = _pick_countdown_dir(search_root, tuple(name for _, name in COUNTDOWN_SOUND_FILES), images=False)
+    if image_dir is None or sound_dir is None:
+        return None
+    step_paths: dict[str, Path] = {}
+    for label, filename in COUNTDOWN_STEP_FILES:
+        if filename is None:
+            continue
+        path = _file_ci(image_dir, filename)
+        if path is None:
+            return None
+        step_paths[label] = path
+    sound_paths: dict[str, Path] = {}
+    for label, filename in COUNTDOWN_SOUND_FILES:
+        path = _file_ci(sound_dir, filename)
+        if path is None:
+            return None
+        sound_paths[label] = path
+    # Psych's first beat is sound-only; Ready, Set and Go occupy the next three.
+    steps: dict[str, str] = {"three": ""}
+    for label, path in step_paths.items():
+        destination = f"Assets/Countdown/steps/{label}.png"
+        entry = sources.add(path)
+        artifacts[destination] = (path, entry)
+        steps[label] = destination
+    sounds: dict[str, str] = {}
+    for label in ("three", "two", "one", "go"):
+        path = sound_paths[label]
+        destination = f"Assets/Countdown/sounds/{path.name.casefold()}"
+        artifacts[destination] = (path, sources.add(path))
+        sounds[label] = destination
+    return {
+        "source": "mod-assets",
+        "steps": steps,
+        "sounds": sounds,
+        "scale": 0.45,
+        "note": "Pack ready/set/go art and intro3/intro2/intro1/introGo sounds staged as Afternight countdown steps.",
+    }
+
+
+def _apply_countdown_metadata(catalog: list[dict], search_root: Path, artifacts: dict,
+                              sources: _Sources, *, skip_key: str | None) -> dict | None:
+    countdown = _stage_static_countdown(search_root, artifacts, sources)
+    skip_map = COUNTDOWN_SKIP_SCRIPTS.get(skip_key or "", {})
+    for song in catalog:
+        song_id = str(song.get("id") or "").casefold()
+        reason = skip_map.get(song_id) or skip_map.get("*")
+        if reason:
+            song["countdown"] = {"skip": True, "source": reason}
+    return countdown
+
+
+def _aire_sprite_presentation(source_path: Path, song_id: str, character: str,
+                              artifacts: dict, sources: _Sources, warnings: list[dict]) -> dict | None:
+    """Export the source animation frames and idle fallback for Aire Muerto."""
+    import xml.etree.ElementTree as ET
+    from PIL import Image
+
+    if not character:
+        return None
+    chars_dir = source_path / "characters"
+    char_file = next((path for path in sorted(chars_dir.glob("*.json"))
+                      if path.stem.casefold() == character.casefold()), None)
+    if char_file is None or not char_file.is_file():
+        warnings.append({"code": "missing-sprite-character", "message": f"No character JSON for {character}."})
+        return None
+    char_data = sources.json(char_file)
+    if not isinstance(char_data, dict):
+        return None
+    image_rel = char_data.get("image")
+    if not isinstance(image_rel, str) or not image_rel:
+        image_rel = f"characters/{character.lower()}"
+    png_path = source_path / "images" / f"{image_rel}.png"
+    xml_path = png_path.with_suffix(".xml")
+    if not png_path.is_file() or not xml_path.is_file():
+        # Windows packs often disagree on capitalization between JSON and files.
+        image_dir = source_path / "images" / Path(image_rel).parent
+        wanted = Path(image_rel).name.casefold()
+        if image_dir.is_dir():
+            by_lower = {child.name.casefold(): child for child in image_dir.iterdir() if child.is_file()}
+            if wanted + ".png" in by_lower and wanted + ".xml" in by_lower:
+                png_path, xml_path = by_lower[wanted + ".png"], by_lower[wanted + ".xml"]
+    if not png_path.is_file() or not xml_path.is_file():
+        warnings.append({"code": "missing-sprite-sheet", "message": f"Missing sprite sheet for {character}."})
+        return None
+    sources.add(png_path)
+    sources.add(xml_path)
+    root = ET.fromstring(xml_path.read_bytes())
+    frames = root.findall("SubTexture")
+    if not frames:
+        warnings.append({"code": "missing-sprite-frame", "message": f"No frames in {xml_path.name}."})
+        return None
+    animations = char_data.get("animations") if isinstance(char_data.get("animations"), list) else []
+    prefix = ""
+    for animation in animations:
+        if isinstance(animation, dict) and animation.get("anim") == "idle":
+            prefix = str(animation.get("name") or "")
+            if prefix:
+                break
+    if not prefix:
+        for animation in animations:
+            if isinstance(animation, dict) and "idle" in str(animation.get("name") or "").casefold():
+                prefix = str(animation.get("name") or "")
+                if prefix:
+                    break
+    prefix_cf = prefix.casefold()
+    chosen = next((frame for frame in frames
+                   if prefix_cf and str(frame.get("name") or "").casefold().startswith(prefix_cf)), frames[0])
+    try:
+        x, y, w, h = (int(float(chosen.get(key))) for key in ("x", "y", "width", "height"))
+        fw = int(float(chosen.get("frameWidth") or w))
+        fh = int(float(chosen.get("frameHeight") or h))
+        fx = int(float(chosen.get("frameX") or 0))
+        fy = int(float(chosen.get("frameY") or 0))
+        if w <= 0 or h <= 0 or fw <= 0 or fh <= 0 or fw > 1024 or fh > 1024:
+            raise ValueError("invalid frame bounds")
+        with Image.open(png_path) as sheet:
+            cell = sheet.crop((x, y, x + w, y + h)).convert("RGBA")
+            if chosen.get("rotated") == "true":
+                cell = cell.rotate(90, expand=True)
+            canvas = Image.new("RGBA", (fw, fh), (0, 0, 0, 0))
+            canvas.paste(cell, (-fx, -fy), cell)
+    except Exception as exc:
+        warnings.append({"code": "sprite-frame-failed", "message": f"Could not crop sprite for {character}: {exc}"})
+        return None
+    destination = f"Assets/Sprites/{song_id}.png"
+    artifacts[destination] = stage_scenes._png(canvas)
+    if __package__:
+        from .sprite_frames import character as pack_character
+    else:
+        from converters.sprite_frames import character as pack_character
+    animation_data = pack_character(png_path, frames, animations, f"Assets/Sprites/{song_id}",
+                                    artifacts, stage_scenes._png)
+    try:
+        character_scale = float(char_data.get("scale", 1))
+    except (TypeError, ValueError):
+        character_scale = 1.0
+    try:
+        sing_duration = float(char_data.get("sing_duration"))
+    except (TypeError, ValueError):
+        sing_duration = None
+    if sing_duration is not None and (not math.isfinite(sing_duration) or sing_duration < 0):
+        sing_duration = None
+    height_fraction = max(0.25, min(0.9, fh * character_scale * 0.6 / 720.0))
+    result = {
+        **animation_data,
+        "path": destination,
+        "character": character,
+        "side": "R",
+        "width": animation_data.get("width", fw),
+        "height": animation_data.get("height", fh),
+        "heightFraction": round(height_fraction, 4),
+        "x": 0.5,
+        "y": 0.5,
+    }
+    if sing_duration is not None:
+        result["singDuration"] = sing_duration
+    return result
+
+
 def _validate_owned_output(output: Path, mod_id: str) -> None:
     if not output.is_dir() or _is_link(output):
         _fail(str(output), "replace requires an ordinary importer-owned directory")
@@ -1591,6 +2085,8 @@ def _psych_v1(song: dict) -> bool:
 def _scripted_effects(sections: list[_PsychSection], scripts: set[str]) -> list:
     """Schedule the reviewed step/beat callbacks as data, without running Lua."""
     effects = []
+    if SHELIXIR_INTRO_SHA256 in scripts:
+        effects.append((0, ["Afternight Fade", 8, 0]))
     if GAMEOVERSE_EFFECTS_SHA256 in scripts:
         effects.extend([(0, ["Afternight Fade Underlay", 9, 0]),
                         (_step_ms(sections, 2256), ["Afternight Fade Underlay", 0.1, 1])])
@@ -1815,7 +2311,8 @@ def convert_psych_chart(data: dict, events_data: Any = None, *, song_id: str | N
             scripted.extend((time, action) for action in group)
     native, local, event_report = _compile_events(events, sections=section_targets, fixed_center=fixed_center,
                                                   stage_zoom=stage_zoom, scripted_effects=scripted,
-                                                  scripts=scripts, handled=handled, camera_controls=controls)
+                                                  scripts=scripts, handled=handled, camera_controls=controls,
+                                                  sprite_animations=collection == "aire")
     if collection in ("otherfloor", "bweswees"):
         native["camEvents"] = psych_shortpacks.directional_camera(native["camEvents"], out_sections, scripts)
     chart: dict[str, Any] = {
@@ -1862,8 +2359,13 @@ def convert_psych_chart(data: dict, events_data: Any = None, *, song_id: str | N
         return _step_ms(section_targets, step)
 
     report["stageChanges"] = stage_scenes.stage_changes(scripts, step_ms, events)
-    report["sceneCues"] = scene_cues + stage_scenes.extra_cues(scripts, step_ms, events, duration_ms)
+    report["sceneCues"] = scene_cues + stage_scenes.extra_cues(scripts, step_ms, events, duration_ms,
+                                                            stage_zoom=stage_zoom)
+    report["mergedEvents"] = events
     report["gameplay"] = stage_scenes.gameplay(song_obj, scripts, step_ms)
+    if collection == "simpgirl" and song_obj.get("song", "").casefold() == "bullshit" and stahen_effects.RULE in scripts:
+        warnings.append({"code": "stage-silhouette-unported",
+                         "message": "Sections 40/56/72/88 tint characters and tween the stage backdrop; notes and HUD stay visible. These stage effects are not yet ported."})
     return chart, report
 
 
@@ -2015,6 +2517,16 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
     frenemy = pack_title == "FRENEMY ECHOES OF THE PAST 2.8"
     if collection or release or frenemy:
         warnings[2] = {"code": "stage-adaptation", "message": "Studio uses the supplied art and a timed storyboard. Original shaders and full rigs are omitted."}
+    frenemy_credits: dict[str, dict[str, str]] = {}
+    credit_template_dest: str | None = None
+    if frenemy:
+        credit_script = source_path / "custom_events" / "Frenemy Song Credit.lua"
+        if credit_script.is_file():
+            frenemy_credits = _frenemy_credit_tables(credit_script)
+        template = source_path / "images" / "frenemy" / "credits" / "papertemplate.png"
+        if template.is_file():
+            credit_template_dest = "Assets/Credits/papertemplate.png"
+            artifacts[credit_template_dest] = (template, sources.add(template))
     songs_path = (source_path / (collection.audio if collection else "songs")).resolve()
     if not songs_path.is_relative_to(root):
         _fail(str(songs_path), "audio directory must be inside the release")
@@ -2118,6 +2630,23 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
             resource_dir = data_dirs.get(resource_key, song_data_dir)
             events_path = resource_dir / "events.json"
             events_data = sources.json(events_path) if events_path.is_file() else None
+            sibling_events_path = song_data_dir / "events.json"
+            if sibling_events_path.is_file() and sibling_events_path.resolve() != events_path.resolve():
+                # Declared-song resolution wins (see above); never inject the
+                # chart-folder file, which may belong to another recording.
+                try:
+                    sibling_data = sources.json(sibling_events_path)
+                    sibling_external = sibling_data
+                    if isinstance(sibling_external, dict):
+                        sibling_song = sibling_external.get("song")
+                        sibling_external = sibling_song.get("events") if isinstance(sibling_song, dict) else sibling_external.get("events")
+                    sibling_count = len(_psych_events(sibling_external, f"{sibling_events_path} events"))
+                    count_text = f"{sibling_count} events"
+                except ImportValidationError:
+                    count_text = "an unknown number of events"
+                warnings.append({"code": "unloaded-sibling-events", "song": song_data_dir.name, "chart": relative_chart,
+                                 "message": (f"Chart-folder events.json ({count_text}) was not loaded; external events resolve "
+                                             f"by declared song to {events_path.relative_to(root).as_posix()}.")})
             script_hashes = handler_hashes | {sources.add(path)["sha256"] for folder in (resource_dir, resource_dir / "scripts")
                                               for path in folder.glob("*") if path.is_file() and path.suffix.lower() in SCRIPT_EXTENSIONS}
             script_hashes.add(sources.add(chart_path)["sha256"])
@@ -2159,14 +2688,7 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
                 dest = f"Assets/Events/{cue['source']}"
                 artifacts[dest] = (path, sources.add(path))
                 media.append({**cue, "path": dest})
-            for row in report["eventReport"]:
-                if any(cue["name"] == row["name"] for cue in media):
-                    row["previewMedia"] = True
-                    if row["status"] == "unsupported":
-                        row.update(status="preview-only", reason="The offline preview plays this media cue. The chart retains the source event.")
             chart_name = f"Charts/{song_id}.{difficulty_id}.json"
-            chart_bytes = _json_bytes(chart, compact=bool(release or collection) or _psych_v1(song_obj))
-            artifacts[chart_name] = chart_bytes
             player1 = _text(song_obj.get("player1", ""), f"{chart_path} player1", empty=True)
             player2 = _text(song_obj.get("player2", ""), f"{chart_path} player2", empty=True)
 
@@ -2223,7 +2745,7 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
                 "eventReport": report["eventReport"], "sourceStrumLines": report["sourceStrumLines"],
                 "sourceChars": [{"side": "L", "characters": [player2] if player2 else []},
                                 {"side": "R", "characters": [player1] if player1 else []}],
-                "source": relative_chart, "sha256": hashlib.sha256(chart_bytes).hexdigest(),
+                "source": relative_chart,
                 "sourceSha256": sources.files[relative_chart]["sha256"], "warnings": report["warnings"],
             }
             if media:
@@ -2237,10 +2759,10 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
 
                 scene = make_set(difficulty["stage"], report["sceneCues"])
                 for cue in media:
-                    if cue["name"] == "Play Sound":
-                        continue
-                    kind = "video" if cue["name"] == "playVideo" else "image"
+                    kind = "sound" if cue["name"] == "Play Sound" else "video" if cue["name"] == "playVideo" else "image"
                     visual = {**cue, "kind": kind}
+                    if kind == "sound":
+                        visual["end"] = max(report["stats"]["durationMs"], cue["time"] + 1)
                     if cue["name"] == "Screamers":
                         visual.update(opacity=.3, motion=True)
                     elif cue["name"] in ("TinkyScreamer", "PopUp", "Tinky"):
@@ -2253,6 +2775,74 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
                     scene["sets"] = {k: make_set(k, []) for k in targets if k != difficulty["stage"].casefold()}
                 difficulty["scene"] = scene
                 difficulty["gameplay"] = report["gameplay"]
+            merged_events = report.pop("mergedEvents")
+            scene = difficulty.get("scene", {})
+            routed_indices = {cue["sourceEventIndex"] for cue in scene.get("cues", []) if "sourceEventIndex" in cue}
+            routed_media = Counter((cue["name"], cue["time"]) for cue in scene.get("cues", []) if "name" in cue)
+            scene_deliveries = Counter()
+            source_noops = Counter()
+            omitted_characters = Counter()
+            for index, event in enumerate(merged_events):
+                key = (event["name"], event["time"])
+                staged = index in routed_indices
+                if not staged and routed_media[key]:
+                    routed_media[key] -= 1
+                    staged = True
+                if staged:
+                    scene_deliveries[event["name"]] += 1
+                    if event in chart["pfnEvents"]:
+                        chart["pfnEvents"].remove(event)
+                elif pack_key == "yerman" and stage_scenes.H_CRYPBG3_STAGE in script_hashes and {
+                    "angela": stage_scenes.H_ANGELA_EVENT,
+                    "unangela": stage_scenes.H_UNANGELA_EVENT,
+                }.get(event["name"]) in script_hashes:
+                    omitted_characters[event["name"]] += 1
+                    if event in chart["pfnEvents"]:
+                        chart["pfnEvents"].remove(event)
+                elif pack_key == "yerman" and event["name"] == "Health Bar Transition":
+                    handler = source_path / "custom_events/Health Bar Transition.lua"
+                    if handler.is_file() and handler.read_bytes() == b"":
+                        sources.add(handler)
+                        source_noops[event["name"]] += 1
+                        if event in chart["pfnEvents"]:
+                            chart["pfnEvents"].remove(event)
+            for row in report["eventReport"]:
+                name = row["name"]
+                count = scene_deliveries[name] or source_noops[name] or omitted_characters[name]
+                if not count:
+                    continue
+                route = "scene.cues" if scene_deliveries[name] else "ignored" if omitted_characters[name] else "source-noop"
+                routes = Counter(row["deliveries"])
+                remaining = count
+                for previous_route in ("pfnEvents", "unsupported"):
+                    moved = min(routes[previous_route], remaining)
+                    routes[previous_route] -= moved
+                    remaining -= moved
+                routes[route] += count - remaining
+                row["deliveries"] = {key: value for key, value in routes.items() if value}
+                row["delivery"] = " + ".join(key for key in row["deliveries"] if key != "unsupported")
+                row["portTarget"] = "local-runtime"
+                if route == "ignored":
+                    row.update(status="ignored", delivery="report", portTarget="report",
+                               reason="Character sprite overlays are intentionally omitted; this pack uses 3D avatars. Aire Muerto is the only character-sprite exception.")
+                elif route == "source-noop":
+                    row.update(status="source-noop", reason="The supplied Health Bar Transition.lua is empty; the source has no effect to play.")
+                else:
+                    row["status"] = "partial-port" if routes["unsupported"] or routes["pfnEvents"] or name in PSYCH_APPROXIMATIONS else "supported-port"
+                    row["reason"] = "Source media is staged on the song clock; runtime playback still requires verification."
+                    if name in PSYCH_APPROXIMATIONS:
+                        row["reason"] += " " + PSYCH_APPROXIMATIONS[name]
+                    row["previewMedia"] = any(cue["name"] == name for cue in media)
+            for row in report["eventReport"]:
+                if row["name"] == "CamZoom Change" and row["status"] == "unsupported" and yerman_effects.H_SONG_CONTRAST in script_hashes:
+                    row["reason"] = "The song resets zoom on every update; the relative delta is transient, and an empty amount errors in the source. No sustained delta is emitted."
+                elif row["name"] == "zoom out" and pack_key == "yerman":
+                    row["reason"] = "No handler for this event was found in the supplied Yerman pack."
+                elif row["status"] == "unsupported" and any(cue["name"] == row["name"] for cue in media):
+                    row.update(status="preview-only", previewMedia=True, reason="The offline preview plays this media cue; no runtime scene cue was staged.")
+            chart_bytes = _json_bytes(chart, compact=bool(release or collection) or _psych_v1(song_obj))
+            artifacts[chart_name] = chart_bytes
+            difficulty["sha256"] = hashlib.sha256(chart_bytes).hexdigest()
             if icon_name_used:
                 difficulty["icon"] = icon_name_used
             if icon_dest is not None:
@@ -2282,9 +2872,43 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
             song["iconPath"] = song_icon_dest
             if song_icon_dest in icon_sizes:
                 song["iconWidth"], song["iconHeight"] = icon_sizes[song_icon_dest]
+        if frenemy:
+            credit_key = song_id.casefold()
+            credit: dict[str, Any] = dict(frenemy_credits.get(credit_key, {}))
+            paper = source_path / "images" / "frenemy" / "credits" / f"{credit_key}-paper.png"
+            if paper.is_file():
+                destination = f"Assets/Credits/{credit_key}-paper.png"
+                artifacts[destination] = (paper, sources.add(paper))
+                credit["paper"] = destination
+            elif credit_template_dest is not None:
+                credit["paper"] = credit_template_dest
+            if credit:
+                song["credits"] = credit
+        if pack_key == "aire":
+            player1 = ""
+            source_chars = difficulties[0].get("sourceChars", [])
+            for entry in source_chars:
+                if isinstance(entry, dict) and entry.get("side") == "R":
+                    chars = entry.get("characters")
+                    if isinstance(chars, list) and chars:
+                        player1 = str(chars[0])
+                        break
+            sprite = _aire_sprite_presentation(source_path, song_id, player1, artifacts, sources, warnings)
+            if sprite is not None:
+                song["presentation"] = {
+                    "mode": "sprite-black",
+                    "background": "#000000",
+                    "hideCharacters": True,
+                    "sprites": [sprite],
+                }
         catalog.append(song)
     if not catalog:
         _fail(str(source_path), "no importable Psych songs (chart plus matching audio) were found")
+    _attach_converted_cutscenes(catalog, artifacts, warnings)
+    countdown_skip_key = "frenemy" if frenemy else (collection.key if collection else (release.song_id if release else ""))
+    countdown_manifest = _apply_countdown_metadata(
+        catalog, root, artifacts, sources, skip_key=countdown_skip_key or None
+    )
     scripts = []
     for path in sorted((path for path in source_path.rglob("*") if path.is_file() and path.suffix.casefold() in SCRIPT_EXTENSIONS), key=lambda path: path.relative_to(source_path).as_posix()):
         scripts.append({**sources.add(path), "status": "not-executed", "imported": False})
@@ -2305,6 +2929,10 @@ def _convert_psych_pack(root: Path, output_path: Path, mod_id: str, *, replace: 
                                                "converter": CONVERTER, "converterVersion": CONVERTER_VERSION}}
     if pack_description:
         manifest["description"] = pack_description
+    if countdown_manifest is not None:
+        manifest["countdown"] = countdown_manifest
+    if credit_template_dest is not None:
+        manifest["credits"] = {"paperTemplate": credit_template_dest}
     if icons_map:
         manifest["icons"] = icons_map
     # Character name -> healthicon key, for runtime Change Character icon swaps.
@@ -2461,10 +3089,13 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
             difficulty_ids.add(difficulty_id)
             source_chart = _object(sources.json(chart_path), str(chart_path))
             relative_chart = chart_path.relative_to(source_path).as_posix()
+            stage = _text(source_chart.get("stage", ""), f"{relative_chart} stage", empty=True)
+            stage_script = source_path / "data/stages/tank.hx"
+            script_hashes = {sources.add(stage_script)["sha256"]} if stage == "tank" and stage_script.is_file() else set()
             chart, report = convert_chart(source_chart, metadata, song_id=song_id, title=song_title,
                                           position_origin=(700, 500) if kora else None,
-                                          source=relative_chart, extra_events=external_events, linear_pan=linear_pan)
-            stage = _text(source_chart.get("stage", ""), f"{relative_chart} stage", empty=True)
+                                          source=relative_chart, extra_events=external_events, linear_pan=linear_pan,
+                                          script_hashes=script_hashes)
             if not song["difficulties"]:
                 song["stage"] = stage
                 song["bpm"] = chart["song"]["bpm"]
@@ -2490,7 +3121,7 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
                                                         sources, report["warnings"])
                 song["stageImported"] = True
             elif linear_pan and stage in stage_scenes.GUMBALL_LAYERS and (source_path / "data/stages" / f"{stage}.xml").is_file():
-                difficulty["scene"] = stage_scenes.gumball_scene(source_path, stage, artifacts, sources)
+                difficulty["scene"] = stage_scenes.gumball_scene(source_path, stage, artifacts, sources, report["sourceEvents"])
                 song["stageImported"] = True
             if "icon" in metadata:
                 song["icon"] = difficulty["icon"] = _text(metadata["icon"], f"{metadata_path} icon")
@@ -2593,6 +3224,14 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
                         difficulty["iconPath"] = resolved
                         if resolved in icon_sizes:
                             difficulty["iconWidth"], difficulty["iconHeight"] = icon_sizes[resolved]
+    # Pack countdown art/sounds (e.g. Kora ready/set/go + intro sounds) and
+    # per-song skip overrides sourced from scripts.
+    codename_countdown = _apply_countdown_metadata(
+        catalog, source_path, artifacts, sources,
+        skip_key="kora" if kora else None,
+    )
+    if codename_countdown is not None:
+        manifest["countdown"] = codename_countdown
     # Countdown-gf presentation (atlas + sounds). The pack's HScript is not
     # executed; only its already-authored atlas frames and sounds are copied,
     # with SubTexture prefixes remapped for Afternight's countdown sprite.
@@ -2601,7 +3240,7 @@ def convert_pack(source: str | Path, output: str | Path, mod_id: str, *, replace
     countdown_sounds = source_path / "sounds" / "countdon"
     sound_files = {label: countdown_sounds / filename for label, filename in
                    (("three", "3.ogg"), ("two", "2.ogg"), ("one", "1.ogg"), ("go", "go.ogg"))}
-    if countdown_png.is_file() and countdown_xml.is_file() and all(p.is_file() for p in sound_files.values()):
+    if "countdown" not in manifest and countdown_png.is_file() and countdown_xml.is_file() and all(p.is_file() for p in sound_files.values()):
         artifacts["Assets/Countdown/gf.png"] = (countdown_png, sources.add(countdown_png))
         artifacts["Assets/Countdown/gf.xml"] = (countdown_xml, sources.add(countdown_xml))
         xml_text = countdown_xml.read_text(encoding="utf-8", errors="strict")
