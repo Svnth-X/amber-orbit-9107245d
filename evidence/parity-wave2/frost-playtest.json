@@ -1,0 +1,83 @@
+{
+  "date": "2026-12-17",
+  "source": "Summary of retained Frost job results, window captures and workspace file listings",
+  "placeId": 13042495892,
+  "placeVersion": 1028,
+  "frostVersion": "3.7.16",
+  "loaderTested": "1.6.1",
+  "loaderSourceSha256": "34d20ce0332c18c194c7610da61cc812148fa6985ee19b4e112102bd9939aa01",
+  "fullCandidatePlayed": false,
+  "deployment": false,
+  "temporaryYuh": {
+    "job": "job_mxrbskjm_ea2uk9",
+    "route": "yerman/yuh/normal",
+    "rate": 2,
+    "pack": "One-song subset of converter 1.8.11 output. The transfer included the chart, two audio stems and the icon.",
+    "chartSourceSha256": "7a34d57ba7266ab293da6f28dec76d377d7f25397a1b28c4e09e45e63a316e3c",
+    "chartBytes": 33477,
+    "phase": "playing",
+    "map": "Yuh",
+    "callbacksAttached": true,
+    "sourcePlayerAlphaPrepared": true,
+    "eventsFired": 2,
+    "eventsFailed": 0,
+    "receptorSamples": 0,
+    "cueErrors": [
+      "cue video asset load failed: Assets/Cutscenes/YUHSTORYBOARD/cutscene.json (cutscene manifest read failed: File does not exist)"
+    ],
+    "limits": "The capture showed gameplay after the opening. The intro was absent from the transfer. Neither the arrow fade nor the complete video was observed. The later Stop call found the loader already idle.",
+    "installedStoryboard": {
+      "frames": 220,
+      "framesPerSecond": 15,
+      "pagesListed": 37,
+      "pageBytes": 24847356,
+      "manifestBytes": 2166,
+      "declaredFilesIncludingAudio": 39,
+      "sizeMismatches": 0,
+      "manifestSha256InOwnershipIndex": "a1611ccffc002daa2d2413effd65a4e594db9aa356cab717507a40debda3ff41"
+    }
+  },
+  "installedPackChecks": {
+    "job": "job_mxrccvap_icpywt",
+    "converter": "1.8.10",
+    "rate": 1,
+    "waitAfterStartSeconds": 5,
+    "runs": [
+      {"route": "simpgirl/bullshit/stx", "map": "Sex", "parts": 134, "started": true, "stopped": true, "selectorReopened": true, "cleanup": true, "cueFailures": 0},
+      {"route": "frenemy/shelixir/normal", "map": "OpenField", "parts": 263, "started": true, "stopped": true, "selectorReopened": true, "cleanup": true, "cueFailures": 0, "preloadedPages": 33, "preloadedSounds": 1, "introVisible": true},
+      {"route": "yen/friedrice/buck", "map": "17Buck", "parts": 28, "started": true, "stopped": true, "selectorReopened": true, "cleanup": true, "cueFailures": 0},
+      {"route": "fnfmodtest/firebrand/normal", "map": "Firebrand", "parts": 257, "started": true, "stopped": true, "selectorReopened": true, "cleanup": true, "cueFailures": 0, "preloadedSounds": 2, "kilns": 8, "kilnMode": 0}
+    ],
+    "limits": "Each run returned idle with the guard inactive. The five seconds were wall time after startup. The runs did not measure late cues, health thresholds, sound output or end-of-song behavior."
+  },
+  "workspaceComparison": {
+    "baseline": "build/rehearsal-packs",
+    "manifestSizesMatchingBaseline": 14,
+    "chartSizesMatchingBaseline": 113,
+    "chartBytes": 6069545,
+    "changedChartsInLocalCandidateComparedWithBaseline": 34,
+    "sameSizeDifferentLocalContents": "YermanImport/Charts/paint.normal.json",
+    "localComparison": {
+      "baselineConverter": "1.8.10",
+      "candidateConverter": "1.8.11",
+      "baselineDifficultiesWithHealthProgram": 0,
+      "candidateDifficultiesWithHealthProgram": 113,
+      "unchangedChartsAmongShortRuns": ["simpgirl/bullshit/stx", "frenemy/shelixir/normal", "fnfmodtest/firebrand/normal"],
+      "friedriceChartDifference": "The candidate adds song.composer = Honebana. Both builds have the same opening events.",
+      "yuhPlayerAlphaCueMs": [0, 8333.333]
+    },
+    "limits": "The installed inventory comparison used sizes. Local baseline and candidate comparisons used file contents."
+  },
+  "restored": {
+    "job": "job_mxrfkr5e_7ha9bt",
+    "loader": "1.6.0",
+    "categories": 14,
+    "songs": 97,
+    "failures": 0,
+    "phase": "idle",
+    "guardActive": false,
+    "scratchPackRemoved": true,
+    "transferServerStopped": true,
+    "temporaryTransferFilesRemoved": true
+  }
+}

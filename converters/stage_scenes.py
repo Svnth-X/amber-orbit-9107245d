@@ -33,8 +33,72 @@ HIDE_LEFT = {
 }
 
 
+H_FNF_DRAIN = "30ee72db1bc4ede0b939e9ab1a5eaa4031d54c0b50dda5b0114088111bc7487c"
+H_FRENEMY_DRAIN = "8543e90af96a93f9edb1682b31f3942e0b1c1d68be578dc3654e15a53dc3a0e5"
+H_GUARDIANS_DRAIN = "5a2f0d77f08a6f4a736203cb810510a44c98ca04eb727bfbe3c385c81a4168c7"
+H_NOCTURNAL_DRAIN = "d729a616cdb00143d2f44e417ad214d702238f66226ee2f829425ec8ce802bea"
+H_SEBONE_DRAIN = "e2935c23017ffea76115bbdb29d607f366f8f659e5d6a05fd1a5c21616ab6de1"
+H_JCRISIS_MISS = "8e28b4990fd1cc441155498e6b1e7a6f0c2be0c5cd5ac590344cd0dd44775ddf"
+H_SIMPGIRL_DRAIN = "4aab373d9d66d2d3eb5726532aa9adeb597fb3fb25f6c23764c1f7d613e641d5"
+
+
+def health_program(song, hashes, step_ms, *, opponent_icon=None):
+    program = {"version": 1, "opponentHit": [], "noteMiss": []}
+    if opponent_icon is not None:
+        program["sourceOpponentIcon"] = opponent_icon
+
+    def hit(source, rows, threshold=None, **selectors):
+        handler = {"sourceSha256": source, "unit": "perHit", "amounts": rows, **selectors}
+        if threshold is not None:
+            handler["stopThreshold"] = threshold
+        program["opponentHit"].append(handler)
+
+    if H_FNF_DRAIN in hashes:
+        hit(H_FNF_DRAIN, [[0, .03]], .2, excludeOpponentIcon="sans")
+    if H_FRENEMY_DRAIN in hashes:
+        hit(H_FRENEMY_DRAIN, [[0, .01]], .05)
+    if H_GUARDIANS_DRAIN in hashes:
+        hit(H_GUARDIANS_DRAIN, [[0, .01]], .2)
+    if H_NOCTURNAL_DRAIN in hashes:
+        hit(H_NOCTURNAL_DRAIN, [[0, .019]], .25, headsOnly=True)
+    if yen_effects.H_FURDEVIL in hashes:
+        hit(yen_effects.H_FURDEVIL, [[step_ms(s), a] for s, a in
+            [(0, .007), (528, 0), (1040, .007), (1296, .025), (1424, .007), (1488, 0)]], .1)
+    if SHATAN in hashes:
+        hit(SHATAN, [[step_ms(400), .015], [step_ms(516), 0]], .05, excludeNoteType="No Animation")
+        hit(SHATAN, [[step_ms(515), .0045]], .05, excludeNoteType="No Animation")
+        program["unhandled"] = ["source-update-frequency-drain", "source-beat-random-health",
+                                "source-equality-step-resets"]
+    for source, amount, threshold in [
+        ("395bab4405c14971d1912907ec030d9a9287d0d9d36c818130d12faf91920797", .016, .15),
+        (H_SIMPGIRL_DRAIN, .01, .1),
+    ]:
+        if source in hashes and not (source == H_SIMPGIRL_DRAIN and song.get("song") == "Fanfire"):
+            hit(source, [[0, amount]], threshold)
+    asylum = "15b65c932b05ef4e63cd75e614ff27994fae4b309793248d4902b77994e44287"
+    if asylum in hashes:
+        sections = song.get("notes", [])
+        starts, step = [], 0
+        for section in sections:
+            starts.append(step)
+            beats = section.get("sectionBeats")
+            step += float(beats) * 4 if beats is not None else float(section.get("lengthInSteps", 16))
+        # Section damage and beat damage are independent source conditions.
+        hit(asylum, [[0, .00425], [step_ms(2176), 0]], headsOnly=True)
+        if len(starts) > 136:
+            hit(asylum, [[step_ms(starts[136]), .05],
+                        [step_ms(starts[137] if len(starts) > 137 else step), 0]], headsOnly=True)
+        if len(starts) > 137:
+            hit(asylum, [[step_ms(starts[137]), .007]], headsOnly=True)
+    if H_SEBONE_DRAIN in hashes:
+        hit(H_SEBONE_DRAIN, [[step_ms(1416), .05], [step_ms(1528), 0]], .1)
+    if H_JCRISIS_MISS in hashes:
+        program["noteMiss"].append({"sourceSha256": H_JCRISIS_MISS, "unit": "perHit", "amount": .5})
+    return program
+
+
 def gameplay(song, hashes, step_ms):
-    rules = {}
+    rules = {"health": health_program(song, hashes, step_ms)}
     if hashes & HIDE_LEFT:
         rules["hideOpponent"] = True
     if hashes & {yen_effects.H_FURDEVIL_MIDDLE, "1ec628c30fd01c316af7416964dbfa94cd0d13eb3ec3fbbb12122e862d00c4bf"}:

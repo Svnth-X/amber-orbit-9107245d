@@ -87,8 +87,8 @@ class ChartConversionTests(unittest.TestCase):
         self.assertEqual(camera[1]["Easing"], "Elastic")
         self.assertEqual(camera[2]["Easing"], "Sine")
         self.assertEqual(out["song"]["events"], [
-            [125, [["Afternight Fade Underlay", 0.5, 1]]],
-            [200, [["Afternight Fade Underlay", 0, 0], ["Afternight Flash", 0.125, "#FFFFFF"]]],
+            [125, [["Afternight Flash Reverse", 0.5, "#000000"]]],
+            [200, [["Afternight Flash", 0.125, "#FFFFFF"]]],
         ])
 
     def test_pair_mapping_and_precision_are_preserved(self):
@@ -624,7 +624,7 @@ class PsychPackTests(unittest.TestCase):
         source = {"song": "fixture", "bpm": 120, "notes": [{"sectionNotes": [[0, 1, 130]]}],
                   "events": [[125, [["Stahen0", "", ""]]], [230, [["ortasikis", "", ""]]]]}
         untouched, report = IMPORTER.convert_psych_chart(source, collection="simpgirl")
-        self.assertEqual(report["gameplay"], {})
+        self.assertEqual(report["gameplay"], {"health": {"version": 1, "opponentHit": [], "noteMiss": []}})
         self.assertEqual([e["name"] for e in untouched["pfnEvents"]], ["Stahen0", "ortasikis"])
         hashes = {IMPORTER.stahen_effects.RULE, IMPORTER.stahen_effects.ALT_STAGE}
         out, report = IMPORTER.convert_psych_chart(source, collection="simpgirl", script_hashes=hashes)

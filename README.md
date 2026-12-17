@@ -9,8 +9,8 @@ and song effects. It has two parts that run differently.
   workspace with `readfile` and `getcustomasset`, hooks the game's client
   code, and blocks outgoing remote calls while an imported song runs. That
   block is not a guarantee of network silence.
-- **Studio:** `build/PFNStagePlayer.luau` is an ordinary LocalScript for
-  rehearsing charts and stages in Roblox Studio, with no executor.
+- **Studio:** [`runtime/StageRehearsal.client.luau`](runtime/StageRehearsal.client.luau)
+  runs the rehearsal in a separate Studio place.
 
 Use only audio, images and builds you have the rights to use.
 
@@ -18,23 +18,34 @@ The [offline converter](converters/codename_to_afn.py) imports Codename and
 Psych Engine charts. See [camera and event delivery](runtime/README.md#camera-and-event-delivery)
 for the timing rules, supported effects, and example turns.
 
-The current live loader is 1.5.10; the latest converter is 1.8.10. The
-[per-difficulty fidelity inventory](docs/FIDELITY_AUDIT.md) records all 113
-charts, including source hashes, note types, event routes and remaining gaps.
-Named live checks and deployment records are in [HANDOFF.md](HANDOFF.md).
+The [1.7.0 candidate](docs/1.7/README.md) uses converter **1.9.0**.
+It adds collectible Custards, Mesmerized note movement, timed health
+changes and higher-resolution cutscenes. The [release checklist](TODO.md)
+tracks verification. The installed build uses **loader 1.6.0 and converter 1.8.10 packs**.
+
+The [temporary Frost test](evidence/parity-wave2/frost-playtest.json) started
+five songs with loader 1.6.1. Four short runs used older packs. Yuh used
+the candidate chart, but its temporary copy lacked the intro video and
+the observer missed the arrow reveal. The session restored loader 1.6.0.
+See the [1.6.1 rehearsal results](evidence/parity-wave2/studio-playtest.json)
+for the previous candidate.
+
+See the [song-by-song results and remaining work](docs/PARITY_WAVE2.md),
+[source research](docs/PARITY_RESEARCH.md), [earlier chart inventory](docs/FIDELITY_AUDIT.md)
+and [deployment history](HANDOFF.md).
 
 ## Stage rehearsal in Roblox Studio
 
-Open `build/StageRehearsalFull.rbxlx` in Studio and press **Play**, or drop
-`build/PFNStagePlayer.luau` into a LocalScript under StarterPlayerScripts in
-your own place. The player covers 14 packs, 97 songs, 113 charts, 93 maps and
-62 mid-song map changes. Press **M** to jump to the next pack, **Q** or **E**
+Open `build/parity-1.7.0/verified-studio/StageRehearsalCandidate.rbxlx`
+to test the current candidate. `build/StageRehearsalFull.rbxlx` remains
+the preserved authored snapshot. The refreshed copy covers 14 packs, 97 songs,
+113 charts, 93 maps and 62 mid-song map changes. Press **M** to jump to the next pack, **Q** or **E**
 for the previous or next chart, **Z** or **X** to seek ten seconds, **P** to
 pause or replay, **R** to reduce motion. Play the lanes with **D F J K** or
 the arrow keys. Seeking starts a fresh scoring run at the chosen time.
 
-`build/PFNStagePlayer.luau` is one self-contained Luau script: the maps,
-charts, cameras and effects are embedded, and it builds its own models when
+The older standalone `build/PFNStagePlayer.luau` embeds the maps,
+charts, cameras and effects. It builds its own models when
 the script starts. It reads audio and cue images from the local Studio
 install's `content` folder. `build/PFNStagePlayer.rbxmx` holds the same
 script with the data as child folders for places that prefer instances.
@@ -49,24 +60,27 @@ when you seek backwards. At the end of the recording, the preview closes
 and the player stands on the permanent rehearsal deck. Only the preview
 uses temporary rooms. The deck and spawn stay in Workspace.
 
-To rebuild, start Studio and run the following from the project directory
-with Python, Pillow, Mutagen and FFmpeg installed.
+To rebuild 1.7.0 in a fresh directory, follow the [candidate build instructions](docs/1.7/README.md#rebuild).
+For the older standalone pack generator, use Python, Pillow, Mutagen and FFmpeg.
 
 ```powershell
 $mods = "$HOME\Desktop\Referencesandmods\(Zipped) Mods\extracted"
-$studio = (Get-Process RobloxStudioBeta | Select-Object -First 1).Path
-python -B tools/stage_rehearsal.py $mods --convert --studio $studio --output build/StageRehearsalFull.rbxlx
+python -B tools/stage_rehearsal.py $mods --convert
 ```
 
-The builder writes new packs to `build/rehearsal-packs/`. It copies media
-to the selected Studio version's local `content` folder. Rebuild after a
-Studio update to refresh those paths. Use `--maps` in place of `--studio`
-and its path to export models without installing media. Review
-`build/stage-verification.json` for each pack's totals and timing gaps.
+This writes importer-owned packs to `build/rehearsal-packs/` and records totals
+and timing gaps in `build/stage-verification.json`. The finished maps and saved
+Studio player have a richer contract than the legacy generator. The builder
+refuses to overwrite those authored outputs or serialize them with lost
+attributes/nesting. `tools/refresh_rehearsal.py` builds a new copy after
+hash-checking the authored place, map library and candidate sources. It
+requires the installed `RobloxStudioBeta.exe` to resolve local media. For
+disposable legacy previews, use `--maps --map-output` with an empty scratch
+directory.
 Memory Card has 180 notes beyond the supplied audio. Pure uses a 3D field
-because the source release lacks its five scenery images. The recordings
-for Chromokopia and Izzy Song end before five image cues each. The report
-lists those cues under `mediaBeyondRecording`.
+because the source release lacks its five scenery images. Chromokopia
+and Izzy Song have audio for every note. Each keeps five late image cues in
+`scene.unreachableCues` for [source comparison](docs/1.7/recordings.md).
 
 ## One-shot packs
 

@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import closing
 from fractions import Fraction
-import io
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tempfile
 
 from PIL import Image
 
 
 MAX_IMAGE_SIZE = 1024
-DEFAULT_FRAME_SIZE = (512, 288)
+MAX_PAGES = 216
+DEFAULT_FRAME_SIZE = (896, 504)
+MAX_DECODED_BYTES = 352 * 1024**2
+LONG_CLIP_BYTES = 600 * 1024**2
 
 
 class ConversionError(ValueError):
@@ -57,7 +63,8 @@ def _probe(video: Path, ffprobe: str) -> tuple[dict, Fraction, bool]:
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,width,height,duration_ts,time_base,duration:format=duration",
+            "stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate,r_frame_rate,"
+            "duration_ts,time_base,duration:stream_side_data=rotation:format=duration",
             "-of",
             "json",
             str(video),
@@ -99,58 +106,132 @@ def _frame_grid(frame_width: int, frame_height: int) -> tuple[int, int]:
     return columns, rows
 
 
+def _display_size(stream: dict) -> tuple[int, int]:
+    width, height = stream.get("width", 0), stream.get("height", 0)
+    if width <= 0 or height <= 0:
+        raise ConversionError("The source video has invalid frame dimensions")
+    sar = stream.get("sample_aspect_ratio")
+    if sar and sar not in ("N/A", "0:1"):
+        ratio = Fraction(sar.replace(":", "/"))
+        if ratio <= 0:
+            raise ConversionError("The source video has an invalid pixel aspect ratio")
+        if ratio < 1:
+            width = max(1, round(width * ratio))
+        else:
+            height = max(1, round(height / ratio))
+    # FFmpeg applies the display matrix before the scale filter.
+    if any(data.get("rotation", 0) % 180 == 90 for data in stream.get("side_data_list", [])):
+        return height, width
+    return width, height
+
+
+def _fit(source: tuple[int, int], bounds: tuple[int, int], *, upscale: bool = False) -> tuple[int, int]:
+    width, height = source
+    scale = min(Fraction(bounds[0], width), Fraction(bounds[1], height))
+    if not upscale and scale >= 1:
+        return source
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _rates(stream: dict, duration: Fraction) -> list[int]:
+    native = 15
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        value = stream.get(key)
+        if value and value not in ("N/A", "0/0") and Fraction(value) > 0:
+            native = max(1, round(Fraction(value)))
+            break
+    if duration > 30:
+        return [min(native, 12)]
+    # Integer divisors keep the same spacing between source frames on CFR clips.
+    rates = [rate for rate in range(30, 15, -1) if native % rate == 0] if duration <= 15 else []
+    return [*rates, min(native, 15)]
+
+
+def _frame_settings(
+    stream: dict, duration: Fraction, fps: int | None = None, frame_size: tuple[int, int] | None = None
+) -> tuple[int, tuple[int, int]]:
+    source = _display_size(stream)
+    if fps is not None and (type(fps) is not int or fps <= 0):
+        raise ConversionError("FPS must be a positive integer")
+    if frame_size is not None:
+        if any(type(side) is not int or side <= 0 for side in frame_size):
+            raise ConversionError("Frame dimensions must be positive integers")
+        _frame_grid(*frame_size)
+        if fps is not None:
+            return fps, frame_size
+
+    # Both players preload entire sheets. Mens can hold three 15-23 second cues together.
+    if frame_size:
+        sizes = [frame_size]
+    elif duration <= 15:
+        sizes = [_fit(source, box) for box in (DEFAULT_FRAME_SIZE, (832, 468), (768, 432))]
+    else:
+        # At 340 pixels high, three frames fit per page instead of two.
+        boxes = [(512, 336), (384, 252), (320, 180)]
+        if duration <= 30:
+            boxes.insert(0, (604, 340))
+        sizes = [_fit(source, box) for box in boxes]
+    rates = [fps] if fps else _rates(stream, duration)
+    byte_limit = LONG_CLIP_BYTES if duration > 30 else MAX_DECODED_BYTES
+    for rate in rates:
+        for width, height in sizes:
+            columns, rows = _frame_grid(width, height)
+            cells = columns * rows
+            pages = math.ceil(duration * rate / cells)
+            if pages <= MAX_PAGES and pages * cells * width * height * 4 <= byte_limit:
+                return rate, (width, height)
+    raise ConversionError("Cutscene exceeds the page or memory budget. Choose a lower FPS or frame size.")
+
+
 def _extract_frames(
     video: Path,
     ffmpeg: str,
     fps: int,
     frame_size: tuple[int, int],
-    duration: Fraction,
-) -> tuple[bytes, int]:
+    picture_size: tuple[int, int],
+    expected_count: int,
+) -> Iterator[bytes]:
     frame_width, frame_height = frame_size
-    expected_count = math.ceil(duration * fps)
     filters = (
-        f"setpts=PTS-STARTPTS,fps=fps={fps}:start_time=0:round=up,"
-        f"scale={frame_width}:{frame_height}:force_original_aspect_ratio=decrease:flags=lanczos,"
-        f"pad={frame_width}:{frame_height}:(ow-iw)/2:(oh-ih)/2:color=black,"
-        "setsar=1,format=rgb24"
+        f"fps=fps={fps}:start_time=0:round=up,"
+        f"scale={picture_size[0]}:{picture_size[1]}:flags=lanczos+accurate_rnd+full_chroma_int,"
+        "setsar=1,format=rgb24,"
+        f"pad={frame_width}:{frame_height}:(ow-iw)/2:(oh-ih)/2:color=black"
     )
-    raw = _run(
-        [
-            ffmpeg,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(video),
-            "-map",
-            "0:v:0",
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            filters,
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ],
-        "frame extraction",
-    )
+    command = [
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(video),
+        "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", filters, "-frames:v", str(expected_count),
+        "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
     frame_bytes = frame_width * frame_height * 3
-    if len(raw) % frame_bytes != 0:
-        raise ConversionError("FFmpeg returned a truncated frame")
-    frame_count = len(raw) // frame_bytes
-    if frame_count == 0:
+    # A second unread pipe can stall the decoder while the PNG encoder is busy.
+    with tempfile.TemporaryFile() as errors:
+        try:
+            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=errors)
+        except OSError as exc:
+            raise ConversionError(f"Could not start frame extraction: {exc}") from exc
+        with process:
+            assert process.stdout is not None
+            count = 0
+            last = None
+            try:
+                while raw := process.stdout.read(frame_bytes):
+                    if len(raw) != frame_bytes:
+                        raise ConversionError("FFmpeg returned a truncated frame")
+                    count += 1
+                    last = raw
+                    yield raw
+                if process.wait():
+                    errors.seek(max(0, errors.tell() - 1200))
+                    detail = errors.read().decode("utf-8", errors="replace").strip()
+                    raise ConversionError(f"frame extraction failed: {detail or process.returncode}")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    if last is None:
         raise ConversionError("FFmpeg did not extract any video frames")
-    if frame_count < expected_count:
-        raw += raw[-frame_bytes:] * (expected_count - frame_count)
-    elif frame_count > expected_count:
-        raw = raw[: expected_count * frame_bytes]
-    return raw, expected_count
+    for _ in range(count, expected_count):
+        yield last
 
 
 def _extract_audio(video: Path, ffmpeg: str, duration: Fraction, has_audio: bool) -> bytes:
@@ -206,78 +287,93 @@ def _extract_audio(video: Path, ffmpeg: str, duration: Fraction, has_audio: bool
     )
 
 
+def _write_pages(
+    frames: Iterator[bytes],
+    directory: Path,
+    frame_size: tuple[int, int],
+    frame_count: int,
+) -> list[str]:
+    width, height = frame_size
+    columns, rows = _frame_grid(width, height)
+    cells = columns * rows
+    pages = []
+    for index, raw in enumerate(frames):
+        cell = index % cells
+        if cell == 0:
+            sheet = Image.new("RGB", (columns * width, rows * height))
+        with Image.frombytes("RGB", frame_size, raw) as frame:
+            sheet.paste(frame, (cell % columns * width, cell // columns * height))
+        if cell == cells - 1 or index == frame_count - 1:
+            name = f"page_{len(pages):03d}.png"
+            sheet.save(directory / name, format="PNG", compress_level=6)
+            sheet.close()
+            pages.append(f"cutscene/{name}")
+    return pages
+
+
+def _previous_pages(manifest: Path) -> set[str]:
+    try:
+        previous = json.loads(manifest.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return set()
+    if not isinstance(previous, dict) or previous.get("version") != 1 or not isinstance(previous.get("pages"), list):
+        return set()
+    return {
+        page for page in previous["pages"]
+        if isinstance(page, str) and re.fullmatch(r"cutscene/page_[0-9]{3,}\.png", page)
+    }
+
+
 def convert_video(
     video: Path,
     output_root: Path,
     *,
-    fps: int = 15,
-    frame_size: tuple[int, int] = DEFAULT_FRAME_SIZE,
+    fps: int | None = None,
+    frame_size: tuple[int, int] | None = None,
     ffmpeg: str = "ffmpeg",
     ffprobe: str = "ffprobe",
 ) -> tuple[dict, Path, int]:
-    if fps <= 0:
-        raise ConversionError("FPS must be a positive integer")
-    frame_width, frame_height = frame_size
-    if frame_width <= 0 or frame_height <= 0:
-        raise ConversionError("Frame dimensions must be positive integers")
-    columns, rows = _frame_grid(frame_width, frame_height)
-
     video = video.expanduser().resolve()
     if not video.is_file():
         raise ConversionError(f"Source video does not exist: {video}")
     video_stream, duration, has_audio = _probe(video, ffprobe)
-    if video_stream.get("width", 0) <= 0 or video_stream.get("height", 0) <= 0:
-        raise ConversionError("The source video has invalid frame dimensions")
+    fps, frame_size = _frame_settings(video_stream, duration, fps, frame_size)
+    picture_size = _fit(_display_size(video_stream), frame_size, upscale=True)
+    columns, rows = _frame_grid(*frame_size)
+    frame_count = math.ceil(duration * fps)
 
-    raw, frame_count = _extract_frames(video, ffmpeg, fps, frame_size, duration)
-    audio = _extract_audio(video, ffmpeg, duration, has_audio)
-    page_capacity = columns * rows
-    page_count = math.ceil(frame_count / page_capacity)
     cutscene_dir = output_root.expanduser() / "cutscene"
     cutscene_dir.mkdir(parents=True, exist_ok=True)
-
-    frame_bytes = frame_width * frame_height * 3
-    page_paths: list[str] = []
-    output_files: list[Path] = []
-    page_width = columns * frame_width
-    page_height = rows * frame_height
-    for page_index in range(page_count):
-        first_frame = page_index * page_capacity
-        last_frame = min(first_frame + page_capacity, frame_count)
-        sheet = Image.new("RGB", (page_width, page_height), (0, 0, 0))
-        for index in range(first_frame, last_frame):
-            cell_index = index - first_frame
-            x = cell_index % columns * frame_width
-            y = cell_index // columns * frame_height
-            offset = index * frame_bytes
-            frame = Image.frombytes("RGB", frame_size, raw[offset : offset + frame_bytes])
-            sheet.paste(frame, (x, y))
-        page_name = f"page_{page_index:03d}.png"
-        page_path = cutscene_dir / page_name
-        with io.BytesIO() as encoded:
-            sheet.save(encoded, format="PNG", optimize=True)
-            page_path.write_bytes(encoded.getvalue())
-        output_files.append(page_path)
-        page_paths.append(f"cutscene/{page_name}")
-
-    audio_path = cutscene_dir / "audio.ogg"
-    audio_path.write_bytes(audio)
-    output_files.append(audio_path)
-    manifest = {
-        "version": 1,
-        "fps": fps,
-        "durationMs": float(duration * 1000),
-        "frameSize": [frame_width, frame_height],
-        "cols": columns,
-        "rows": rows,
-        "frameCount": frame_count,
-        "pages": page_paths,
-        "audio": "cutscene/audio.ogg",
-    }
     manifest_path = cutscene_dir / "cutscene.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    output_files.append(manifest_path)
-    total_bytes = sum(path.stat().st_size for path in output_files)
+    with tempfile.TemporaryDirectory(dir=cutscene_dir) as temp:
+        staged = Path(temp)
+        with closing(_extract_frames(video, ffmpeg, fps, frame_size, picture_size, frame_count)) as frames:
+            pages = _write_pages(frames, staged, frame_size, frame_count)
+        (staged / "audio.ogg").write_bytes(_extract_audio(video, ffmpeg, duration, has_audio))
+        manifest = {
+            "version": 1,
+            "fps": fps,
+            "durationMs": float(duration * 1000),
+            "frameSize": list(frame_size),
+            "cols": columns,
+            "rows": rows,
+            "frameCount": frame_count,
+            "pages": pages,
+            "audio": "cutscene/audio.ogg",
+        }
+        (staged / manifest_path.name).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        # Never publish a grid that points at sheets from two different conversions.
+        obsolete = _previous_pages(manifest_path).difference(pages)
+        manifest_path.unlink(missing_ok=True)
+        for relative in [*pages, manifest["audio"]]:
+            name = Path(relative).name
+            (staged / name).replace(cutscene_dir / name)
+        for relative in obsolete:
+            (cutscene_dir / Path(relative).name).unlink(missing_ok=True)
+        (staged / manifest_path.name).replace(manifest_path)
+    total_bytes = manifest_path.stat().st_size + sum(
+        (cutscene_dir / Path(relative).name).stat().st_size for relative in [*pages, manifest["audio"]]
+    )
     return manifest, manifest_path, total_bytes
 
 
@@ -298,8 +394,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("video", type=Path, help="source cutscene video with an audio stream")
     parser.add_argument("--output-root", type=Path, required=True, help="output directory that contains cutscene/")
-    parser.add_argument("--fps", type=int, default=15, help="output frame rate (default: 15)")
-    parser.add_argument("--frame-size", type=_parse_frame_size, default=DEFAULT_FRAME_SIZE, metavar="WIDTHxHEIGHT")
+    parser.add_argument("--fps", type=int, help="override the automatic frame rate")
+    parser.add_argument("--frame-size", type=_parse_frame_size, metavar="WIDTHxHEIGHT",
+                        help="fit the picture into a fixed frame instead of using the source aspect ratio")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     parser.add_argument("--ffprobe", default="ffprobe", help="FFprobe executable")
     args = parser.parse_args(argv)
@@ -317,7 +414,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(f"Duration: {manifest['durationMs']:.3f} ms")
-    print(f"Frames: {manifest['frameCount']}")
+    width, height = manifest["frameSize"]
+    print(f"Frames: {manifest['frameCount']} at {manifest['fps']} fps, {width}x{height}")
     print(f"Pages: {len(manifest['pages'])}")
     print(f"Total output: {total_bytes:,} bytes")
     print(f"Manifest: {manifest_path}")

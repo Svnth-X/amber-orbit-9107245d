@@ -1,5 +1,18 @@
 # Local Codename and Psych pack loader for Afternight
 
+The working source is loader **1.7.0** with **1.9.0** packs. The installed version is **1.6.0**
+with converter **1.8.10** packs. The [temporary playback checks](../docs/PARITY_WAVE2.md#frost-playback)
+covered a partial Yuh candidate and four short runs with the older packs.
+The [1.7.0 report](../docs/1.7/README.md) covers the changes and what the rehearsal can verify.
+
+For Nocturnal Protocol, each successful Custard head earns one pickup and
+0.23 additional health up to the health cap. Ten pickups at 197.053 s
+select the good ending. Seeking starts a fresh run in Studio and resets
+the count. Mesmerized's moving heads keep their original hit times.
+Reduced motion turns off their displacement and the background videos.
+
+## Installed build and earlier playback
+
 Loader 1.6.0 includes the polished Studio map library: 89 individually lit 3D
 maps across 18 palettes, plus the four Aire sprite-only placeholder entries.
 It reads the lighting profiles stored on the models, preserves authored colors,
@@ -91,8 +104,8 @@ so they work on replay. Cleanup removes the effect and restores the
 previous event handler.
 
 Game Guardians uses its 3D `StageMaps` room (`GuardianStage` -> `GuardianRed`)
-with a pre-song cutscene overlay. The sibling `pilot/cutscene/` folder still
-supplies its intro; the 2D `PFNPilotStage` overlay is not used. Stage models
+with a pre-song cutscene overlay. Version 1.7.0 reads the converted intro
+from the pack first. The sibling `pilot/cutscene/` folder supplies the fallback. Stage models
 load from the game UI as well as the executor
 (see [loader 1.4.2](#stage-model-loading-from-the-game-ui-loader-142)). The
 standalone Studio player is documented in the
@@ -483,7 +496,7 @@ charts preserve note timing, but health can fall faster than in either mod.
 ## Limitations (not imported, not proven)
 
 - Full character rigs, dialogue, and shaders are not imported; see
-  [Custom 3D stage maps](#custom-3d-stage-maps) for the stage and cue support
+  [Custom 3D stage maps](#custom-3d-stage-maps-loader-120) for the stage and cue support
   that exists. Pack scripts (Haxe/HScript/Lua) are never executed. Song head icons and
   the countdown-GF presentation are imported (countdown steps are static
   first-frame crops with the pack's 3/2/1/Go sounds, not the animated

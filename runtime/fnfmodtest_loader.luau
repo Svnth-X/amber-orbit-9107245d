@@ -17,8 +17,6 @@ local GAME_IDENTITY = 2
 local DEFAULT_BASE_PATH = "PFNCustomSongs/ImportedMod"
 local DEFAULT_MOD_NAME = "PFNCustomSongs"
 local MAX_SOURCE_CHARS = 190000
-local HEALTH_DRAIN = 0.03
-local HEALTH_FLOOR = 0.2
 local SOLO_SPOT_MAX_DIST = 18
 local GLOBAL_KEY = "__PFNCustomSongsLoader"
 
@@ -63,7 +61,7 @@ local getobjectsFn: any = ex("getobjects")
 local globalRequire: any = require
 
 local M: any = {
-	VERSION = "1.6.0",
+	VERSION = "1.7.0",
 	playing = false,
 	lastReport = nil,
 	_basePath = DEFAULT_BASE_PATH,
@@ -533,11 +531,11 @@ end
 
 local NATIVE_COUNTDOWN = "Friday Night Funkin'"
 
--- Countdown resolution: per-song override, then mod assets, then Afternight's
--- native countdown. A song override with skip=true preserves source scripts
--- that intentionally jump straight into the song.
-local function resolveCountdownChoice(song: any, manifest: any): (string, any)
-	local songCd = type(song) == "table" and rawget(song, "countdown") or nil
+-- A difficulty override replaces song metadata, including an explicit source-default choice.
+local function resolveCountdownChoice(song: any, manifest: any, difficulty: any?): (string, any)
+	local diffCd = type(difficulty) == "table" and rawget(difficulty, "countdown") or nil
+	local songCd = if type(diffCd) == "table" then diffCd
+		else type(song) == "table" and rawget(song, "countdown") or nil
 	if type(songCd) == "table" then
 		if rawget(songCd, "skip") == true then
 			return "skip", songCd
@@ -551,7 +549,8 @@ local function resolveCountdownChoice(song: any, manifest: any): (string, any)
 		end
 	end
 	local modCd = type(manifest) == "table" and rawget(manifest, "countdown") or nil
-	if type(modCd) == "table" and (type(rawget(modCd, "sounds")) == "table" or rawget(modCd, "atlas") ~= nil) then
+	if type(modCd) == "table" and (type(rawget(modCd, "sounds")) == "table" or rawget(modCd, "atlas") ~= nil
+		or type(rawget(modCd, "steps")) == "table") then
 		return "custom", modCd
 	end
 	return "native", nil
@@ -564,6 +563,13 @@ local function countdownRegistryFields(kind: string): (boolean, string?)
 		return false, "PFNCountdown"
 	end
 	return false, NATIVE_COUNTDOWN
+end
+
+local function difficultyDisplay(song: any, difficulty: any): (any, any)
+	local title = rawget(difficulty, "title")
+	local artist = rawget(difficulty, "artist")
+	return if type(title) == "string" and title ~= "" then title else rawget(song, "title"),
+		if type(artist) == "string" and artist ~= "" then artist else rawget(song, "artist")
 end
 
 local function buildRegistryEntry(refs: any, manifest: any): any
@@ -614,15 +620,23 @@ local function buildRegistryEntry(refs: any, manifest: any): any
 				for _, d in diffs do
 					if type(d) == "table" then
 						local key = canonicalDiffName(refs, d)
+						local diffKind = resolveCountdownChoice(song, manifest, d)
+						local diffSkip, diffCountdown = countdownRegistryFields(diffKind)
+						if diffKind == "custom" then anyCustom = true end
 						local diffEntry: any = {
-							SkipCountdown = skipCd,
-							Countdown = countdownName,
+							SkipCountdown = diffSkip,
+							Countdown = diffCountdown,
 						}
 						for _, name in ipairs(names) do
 							local diffKey = name .. "-" .. key
 							if rawget(entry.Songs, diffKey) == nil then
 								rawset(entry.Songs, diffKey, diffEntry)
 							end
+						end
+						local diffTitle = rawget(d, "title")
+						if type(diffTitle) == "string" and diffTitle ~= "" then
+							local alias = diffTitle .. "-" .. key
+							if rawget(entry.Songs, alias) == nil then rawset(entry.Songs, alias, diffEntry) end
 						end
 					end
 				end
@@ -804,6 +818,8 @@ local function resolveStageScene(diffEntry: any): any
 				local t1 = tonumber(rawget(cue, "end"))
 				if (kind == "image" or kind == "video" or kind == "sound") and t0 ~= nil and t1 ~= nil and t1 > t0 and isSafeRel(rawget(cue, "path")) then
 					local preRoll = rawget(cue, "preRoll") == true
+					local postRoll = tonumber(rawget(cue, "postRoll")) or 0
+					if postRoll ~= postRoll or math.abs(postRoll) == math.huge then postRoll = 0 end
 					local rect: any = nil
 					local rawRect = rawget(cue, "rect")
 					if type(rawRect) == "table" then
@@ -829,6 +845,9 @@ local function resolveStageScene(diffEntry: any): any
 						path = rawget(cue, "path"),
 						cutscene = rawget(cue, "cutscene"),
 						preRoll = preRoll,
+						postRoll = math.clamp(postRoll, 0, 30000),
+						playbackOrigin = tonumber(rawget(cue, "playbackOrigin")) or t0,
+						composition = if rawget(cue, "composition") == "background" then "background" else "overlay",
 						titleCard = rawget(cue, "titleCard") == true,
 						loop = rawget(cue, "loop") == true,
 						sheet = sheet,
@@ -840,6 +859,7 @@ local function resolveStageScene(diffEntry: any): any
 						stretch = rawget(cue, "stretch") == true,
 						rate = tonumber(rawget(cue, "rate")) or 1,
 						muted = rawget(cue, "muted") == true,
+						motion = rawget(cue, "motion") == true,
 						volume = tonumber(rawget(cue, "volume")),
 						rect = rect,
 						ending = rawget(cue, "ending"),
@@ -1001,7 +1021,11 @@ local function resolvePreRollCutscene(stageInfo: any, basePath: string): any
 		rootPath = basePath,
 		cutsceneManifest = cutsceneRel,
 	}
-	local info: any = { rootPath = basePath, report = report, valid = false, preRollCue = cue }
+	local postRoll = tonumber(cue.postRoll) or 0
+	if postRoll ~= postRoll or math.abs(postRoll) == math.huge then postRoll = 0 end
+	local info: any = { rootPath = basePath, report = report, valid = false, preRollCue = cue,
+		postRollMs = math.clamp(postRoll, 0, 30000) }
+	report.postRollMs = info.postRollMs
 	local cutscenePath = joinPath(basePath, cutsceneRel)
 	local okCutRead, cutText = readWorkspaceText(cutscenePath)
 	if not okCutRead then
@@ -1155,6 +1179,8 @@ local function preloadPlayIcons(ctx: any, song: any, diffEntry: any): number
 	add(songIconRel(song, diffEntry))
 	add(type(song) == "table" and rawget(song, "iconPath") or nil)
 	add(type(diffEntry) == "table" and rawget(diffEntry, "iconPath") or nil)
+	local pickup = ctx.noteVisuals and ctx.noteVisuals.rules.CustardNote
+	if pickup then add(pickup.headImage) end
 	local swaps = type(diffEntry) == "table" and rawget(diffEntry, "swapIcons") or nil
 	if type(swaps) == "table" then
 		for _, entry in ipairs(swaps) do
@@ -1166,6 +1192,7 @@ local function preloadPlayIcons(ctx: any, song: any, diffEntry: any): number
 	local localPlayer = game:GetService("Players").LocalPlayer
 	local playerGui = localPlayer ~= nil and localPlayer:FindFirstChild("PlayerGui") or nil
 	if #rels == 0 or playerGui == nil then
+		if pickup then ctx.rep.noteVisualError = "Custard head preload needs PlayerGui." end
 		ctx.rep.iconPreload = { total = #rels, loaded = 0 }
 		return 0
 	end
@@ -1185,6 +1212,7 @@ local function preloadPlayIcons(ctx: any, song: any, diffEntry: any): number
 	frame.Position = UDim2.fromScale(0.5, 0.5)
 	frame.Parent = gui
 	local samples: { any } = {}
+	local pickupSample = nil
 	for _, rel in ipairs(rels) do
 		local content = loadLocalContent(ctx.basePath, rel)
 		if content ~= nil then
@@ -1195,6 +1223,7 @@ local function preloadPlayIcons(ctx: any, song: any, diffEntry: any): number
 			image.Size = UDim2.fromOffset(3, 3)
 			image.Parent = frame
 			table.insert(samples, image)
+			if pickup and rel == pickup.headImage then pickupSample = image end
 		end
 	end
 	local contentProvider = game:GetService("ContentProvider")
@@ -1220,6 +1249,13 @@ local function preloadPlayIcons(ctx: any, song: any, diffEntry: any): number
 	for _, image in ipairs(samples) do
 		if image.IsLoaded then
 			loaded += 1
+		end
+	end
+	if pickup and ctx.noteVisuals and ctx.alive then
+		if pickupSample and pickupSample.IsLoaded then
+			ctx.noteVisuals.content = pickupSample.ImageContent
+		else
+			ctx.rep.noteVisualError = "Custard head did not load. Using the native head."
 		end
 	end
 	gui:Destroy()
@@ -2167,11 +2203,16 @@ local function extractTimeline(decoded: any): (any, any)
 			if type(ev) == "table" then
 				seq += 1
 				info.events += 1
+				local name = tostring(rawget(ev, "name") or "")
+				local time = rawget(ev, "time")
+				if name == "PFN HUD Alpha" and (type(time) ~= "number" or time ~= time) then
+					time = -1 -- Preserve invalid input for the pre-start cue check.
+				end
 				table.insert(items, {
-					time = tonumber(rawget(ev, "time")) or 0,
+					time = tonumber(time) or 0,
 					seq = seq,
 					kind = "event",
-					name = tostring(rawget(ev, "name") or ""),
+					name = name,
 					params = rawget(ev, "params") or {},
 				})
 			end
@@ -2197,7 +2238,6 @@ local function extractTimeline(decoded: any): (any, any)
 								if isOpponent then
 									seq += 1
 									info.opponentNotes += 1
-									table.insert(items, { time = t, seq = seq, kind = "oppHit" })
 								elseif isPlayer then
 									info.playerNotes += 1
 								else
@@ -2570,7 +2610,9 @@ function StageScenery.prepare(ctx: any, decoded: any)
 		for _, event in ipairs(decoded.pfnEvents or {}) do
 			local params = event.params or {}
 			local mode = tonumber(params[2])
-			if event.name == "HScript Call" and params[1] == "beatSwitch" and mode and mode >= 0 and mode <= 4 then
+			if (event.name == "PFN Stage Call" or event.name == "HScript Call") and #params == 2
+				and params[1] == "beatSwitch" and type(params[2]) == "string"
+				and table.find({"0", "1", "2", "3", "4"}, params[2]) ~= nil then
 				table.insert(ctx.stageKilns, {t = event.time, value = mode,
 					beat = math.floor(StageScenery.beat(ctx, event.time))})
 			end
@@ -2602,6 +2644,30 @@ function StageScenery.transition(opening: string, changes: any, i: number): any
 	end
 	return {t = change.t, duration = math.min(duration, after * 0.45),
 		previous = if i == 1 then opening else changes[i - 1].map}
+end
+
+function StageScenery.softenBackdrop(room: Model)
+	local name = room.Name
+	local gallery = name == "WhiteGallery"
+	if not gallery and name ~= "17Buck" and name ~= "Buck" and name ~= "Buck2" and name ~= "White" then return end
+	if room:GetAttribute("SceneVersion") ~= 2 or room:GetAttribute("ProfileVersion") ~= 3
+		or room:GetAttribute("Grade") ~= "paper" then return end
+	local props = room:FindFirstChild("Scenery")
+	if not props then return end
+	local labels = if gallery then {"RearWall", "ReturnWall", "Ceiling"}
+		else {"Floor", "Sweep", "Cyclorama", "Wing", "Canopy"}
+	local material = if gallery then Enum.Material.SmoothPlastic else Enum.Material.Neon
+	local level = if gallery then 253 else 239
+	local shade = if gallery then Color3.fromRGB(174, 174, 174) else Color3.fromRGB(146, 146, 146)
+	for _, part in props:GetChildren() do
+		if not part:IsA("BasePart") or part.Transparency ~= 0 or part.Material ~= material
+			or not table.find(labels, part.Name) then continue end
+		local c = part.Color
+		if c.R == c.G and c.G == c.B and math.round(c.R * 255) == level then
+			part.Material = Enum.Material.SmoothPlastic
+			part.Color = shade
+		end
+	end
 end
 
 function StageScenery.mount(room: any, sourcePivot: any, scale: number): any
@@ -2683,7 +2749,7 @@ function StageScenery.draw(ctx: any, ms: number)
 		local mode, index = pattern.value, math.floor(beat) - pattern.beat
 		for i, emitter in pairs(look.kilns) do
 			local active = mode == 0 or (mode == 1 and index % 8 == i - 1)
-				or (mode == 2 and (index + i) % 2 == 0) or (mode == 3 and index % 2 == 0)
+				or (mode == 2 and (index + i - 1) % 2 == 0) or (mode == 3 and index % 2 == 0)
 			local glow = if reduced then 0.53 elseif active then 0.2 + 0.8 * math.exp(-(beat % 1) * 4) else 0.06
 			emitter.part.Transparency = 0.88 * (1 - glow)
 			if emitter.lamp then emitter.lamp.Brightness, emitter.lamp.Enabled = glow * 1.35, glow > 0.08 end
@@ -2852,6 +2918,7 @@ local function buildStageModel(ctx: any, mapName: string): any
 		return nil, "stage model unavailable: " .. mapName
 	end
 	local clone = template:Clone()
+	StageScenery.softenBackdrop(clone)
 	local authored = template:GetAttribute("SceneVersion") == 2
 	for _, d in ipairs(clone:GetDescendants()) do
 		if d:IsA("BasePart") then
@@ -2995,6 +3062,9 @@ local function syncStageCues(ctx: any, rawMs: number)
 		local stop = if cue.preRoll then -(info.prerollMax or 0) + cue.t1 else cue.t1
 		local cueTime = t
 		local active = playing and not ctx.cuesHidden and cueTime >= start and cueTime < stop
+		if active and (cue.composition == "background" or cue.motion) then
+			active = not (ctx.reducedMotion or game:GetService("GuiService").ReducedMotionEnabled)
+		end
 		if cue.ending ~= nil and ctx.ending ~= cue.ending then
 			active = false
 		end
@@ -3025,7 +3095,15 @@ local function syncStageCues(ctx: any, rawMs: number)
 		elseif rec.mode == "cutscene" then
 			if active then
 				local clip = rec.clip
-				local elapsedMs = math.max(0, (cueTime - start) * (cue.rate or 1))
+				local origin = start + ((cue.playbackOrigin or cue.t0) - cue.t0)
+				local elapsedMs = math.max(0, (cueTime - origin) * (cue.rate or 1))
+				local opacity = cue.opacity or 1
+				if cue.fadeIn and cue.fadeIn > 0 then
+					opacity *= math.clamp((cueTime - start) / cue.fadeIn, 0, 1)
+				end
+				if cue.fadeOut and cue.fadeOut > 0 then
+					opacity *= math.clamp((stop - cueTime) / cue.fadeOut, 0, 1)
+				end
 				if cue.loop and clip.durationMs > 0 then
 					elapsedMs %= clip.durationMs
 				elseif elapsedMs > clip.durationMs then
@@ -3042,16 +3120,15 @@ local function syncStageCues(ctx: any, rawMs: number)
 							(cell % clip.cols) * clip.frameSize[1],
 							(cell // clip.cols) * clip.frameSize[2]
 						)
+						local previous = rec.pages[rec.page]
+						if previous and previous ~= page then previous.Visible = false end
 						page.Visible = true
-						for index, other in pairs(rec.pages) do
-							if index ~= pageIndex and other ~= nil then
-								other.Visible = false
-							end
-						end
 						rec.frame = frame
 						rec.page = pageIndex
 					end
 				end
+				local visiblePage = rec.pages[rec.page]
+				if visiblePage ~= nil then visiblePage.ImageTransparency = 1 - opacity end
 				local audio = rec.audio
 				if audio ~= nil and audio.IsLoaded then
 					audio.Volume = if cue.muted then 0 elseif cue.volume ~= nil then math.clamp(cue.volume, 0, 1)
@@ -3065,7 +3142,8 @@ local function syncStageCues(ctx: any, rawMs: number)
 					end
 					if paused and audio.Playing then
 						audio:Pause()
-					elseif not paused and not audio.Playing and (cue.loop or elapsedMs < clip.durationMs) then
+					elseif not paused and not audio.Playing and (cue.loop or elapsedMs < clip.durationMs)
+						and (not audio.TimeLength or audio.TimeLength <= 0 or targetSec < audio.TimeLength) then
 						audio:Play()
 					end
 				end
@@ -3119,6 +3197,31 @@ end
 
 local loadPilotAsset: any
 
+local function stageFilmSurface(ctx: any): SurfaceGui?
+	if ctx.filmPlane then return ctx.filmSurface end
+	if not ctx.stageModel or not ctx.stageFolder then return nil end
+	-- The room clones share an origin. Keep the screen through timed room swaps.
+	local plane = Instance.new("Part")
+	plane.Name = "StageFilm"
+	plane.Anchored = true
+	plane.CanCollide, plane.CanTouch, plane.CanQuery = false, false, false
+	plane.Transparency, plane.CastShadow = 1, false
+	local scale = ctx.stageModel:GetScale()
+	plane.Size = Vector3.new(48 * scale, 27 * scale, 0.05)
+	plane.CFrame = ctx.stageModel:GetPivot() * CFrame.new(0, 5 * scale, -9 * scale) * CFrame.Angles(0, math.pi, 0)
+	local surface = Instance.new("SurfaceGui")
+	surface.Name = "Background"
+	surface.Face = Enum.NormalId.Front
+	surface.SizingMode = Enum.SurfaceGuiSizingMode.FixedSize
+	surface.CanvasSize = Vector2.new(1280, 720)
+	surface.LightInfluence = 0
+	surface.AlwaysOnTop = false
+	surface.Parent = plane
+	plane.Parent = ctx.stageFolder
+	ctx.filmPlane, ctx.filmSurface = plane, surface
+	return surface
+end
+
 local function createStageCues(ctx: any): number
 	local gui = getEventOverlay(ctx)
 	if gui == nil then
@@ -3157,8 +3260,10 @@ local function createStageCues(ctx: any): number
 	end
 	local failed = 0
 	local cueErrors: { string } = {}
+	local compositionLimits: { string } = {}
 	local objs: { any } = {}
 	for _, cue in ipairs(ctx.stageSceneInfo.cues) do
+		if cue.preRoll and ctx.skipPreRollCues then continue end
 		local ok, rec = pcall(function()
 			if cue.kind == "sound" then
 				local asset = loadPilotAsset(ctx.basePath, cue.path)
@@ -3215,6 +3320,7 @@ local function createStageCues(ctx: any): number
 					image.BackgroundTransparency = 1
 					image.BorderSizePixel = 0
 					image.ImageContent = content
+					image.ImageTransparency = 1 - (cue.opacity or 1)
 					image.Position = UDim2.fromScale(0, 0)
 					image.Size = UDim2.fromScale(1, 1)
 					image.ZIndex = 2
@@ -3225,8 +3331,17 @@ local function createStageCues(ctx: any): number
 					pages[index] = image
 				end
 				frameRoot.Visible = false
-				frameRoot.Parent = container
-				local audioUri = select(1, loadPilotAsset(ctx.basePath, clip.audio))
+				local surface = nil
+				if cue.composition == "background" then
+					local okSurface, target = pcall(stageFilmSurface, ctx)
+					if okSurface and target then
+						surface = target
+					else
+						table.insert(compositionLimits, cue.path .. ": screen overlay; depth behind 3D actors unavailable")
+					end
+				end
+				frameRoot.Parent = surface or container
+				local audioUri = if cue.muted then nil else select(1, loadPilotAsset(ctx.basePath, clip.audio))
 				local audio: any = nil
 				if type(audioUri) == "string" and audioUri ~= "" then
 					local okSound, sound = pcall(function()
@@ -3328,8 +3443,7 @@ local function createStageCues(ctx: any): number
 			end
 		end
 	end
-	-- Load all converted cutscene pages before the song can start so the first
-	-- frames never flash blank while local images decode.
+	-- Warm the playback labels themselves to avoid a blank first frame.
 	if #preload > 0 then
 		local contentProvider = game:GetService("ContentProvider")
 		if contentProvider ~= nil then
@@ -3385,6 +3499,8 @@ local function createStageCues(ctx: any): number
 	warmup:Destroy()
 	if type(ctx.rep.stageScene) == "table" then
 		ctx.rep.stageScene.cuesFailed = failed
+		ctx.rep.stageScene.backgroundSurface = ctx.filmPlane ~= nil
+		ctx.rep.stageScene.compositionLimits = if #compositionLimits > 0 then compositionLimits else nil
 		if #samples > 0 then
 			ctx.rep.stageScene.cutscenePagesTotal = #samples
 			ctx.rep.stageScene.cutscenePagesPreloaded = preloadedPages
@@ -3566,6 +3682,7 @@ local function clearPilotIntro(ctx: any)
 	local state = ctx.pilotState
 	if state ~= nil then
 		state.active = false
+		state.postRollActive = false
 		if state.inputConn ~= nil then
 			pcall(function()
 				state.inputConn:Disconnect()
@@ -3827,6 +3944,7 @@ local function preparePilotCutscene(ctx: any): boolean
 			image.ImageTransparency = 0.98
 			image.Visible = true
 			image.ImageRectSize = Vector2.new(clip.frameSize[1], clip.frameSize[2])
+			image.ScaleType = Enum.ScaleType.Fit
 			image.Parent = warmup
 			state.pages[index] = image
 			table.insert(state.preload, image)
@@ -3967,6 +4085,14 @@ local function runPilotIntro(ctx: any)
 	local state = ctx.pilotState
 	local info = type(ctx.introInfo) == "table" and ctx.introInfo or ctx.pilotInfo
 	local report = type(info) == "table" and info.report or nil
+	if not ctx.alive or activeCtx ~= ctx then
+		if type(report) == "table" then
+			report.introActive = false
+			report.introCancelled = true
+		end
+		clearPilotIntro(ctx)
+		return
+	end
 	if state == nil or state.introContainer == nil or state.audio == nil or state.clip == nil then
 		if type(report) == "table" then
 			report.introActive = false
@@ -3984,6 +4110,11 @@ local function runPilotIntro(ctx: any)
 		report.introActive = true
 		report.introSkipped = false
 		report.introEnded = false
+		report.introCancelled = false
+		report.postRollActive = false
+		report.postRollElapsedMs = 0
+		report.postRollCompleted = false
+		report.postRollCancelled = false
 	end
 	local inputService = game:GetService("UserInputService")
 	if inputService ~= nil then
@@ -4020,20 +4151,26 @@ local function runPilotIntro(ctx: any)
 	updatePilotCutsceneFrame(ctx, 0)
 	local started = os.clock()
 	local elapsedMs = 0
-	while state.active and ctx.alive do
+	local completed = false
+	local tailStart, tailBase = nil, 0
+	while state.active and ctx.alive and activeCtx == ctx do
 		local okTime, timePos = pcall(function()
 			return state.audio.TimePosition
 		end)
-		if okTime and type(timePos) == "number" then
+		if state.ended then
+			-- AudioPlayer can reset TimePosition before a final silent video frame.
+			if not tailStart then
+				tailStart = os.clock()
+				tailBase = math.max(elapsedMs, (tonumber(state.audio.TimeLength) or 0) * 1000)
+			end
+			elapsedMs = tailBase + (os.clock() - tailStart) * 1000
+		elseif okTime and type(timePos) == "number" then
 			elapsedMs = math.max(0, timePos * 1000)
 		end
-		local ended = state.ended
-			or elapsedMs >= clip.durationMs
-			or math.floor(elapsedMs * clip.fps / 1000) >= clip.frameCount
-		if ended then
-			local finalMs = math.max(elapsedMs, clip.durationMs)
-			updatePilotCutsceneFrame(ctx, finalMs)
-			elapsedMs = finalMs
+		if elapsedMs >= clip.durationMs then
+			completed = true
+			elapsedMs = clip.durationMs
+			updatePilotCutsceneFrame(ctx, elapsedMs)
 			break
 		end
 		updatePilotCutsceneFrame(ctx, elapsedMs)
@@ -4045,18 +4182,43 @@ local function runPilotIntro(ctx: any)
 			elapsedMs = clip.durationMs
 			break
 		end
-		task.wait(0.02)
+		task.wait(math.min(0.02, (clip.durationMs - elapsedMs) / 1000))
 	end
 	local skipped = state.skipRequested == true
+	local cancelled = not ctx.alive or activeCtx ~= ctx or not state.active
 	state.active = false
 	setPilotAttr(ctx, "IntroActive", false)
 	if type(report) == "table" then
 		report.introActive = false
 		report.introSkipped = skipped
-		report.introEnded = not skipped
+		report.introEnded = completed and not skipped and not cancelled
+		report.introCancelled = cancelled
 		report.introMs = math.floor(elapsedMs)
 	end
 	clearPilotIntro(ctx)
+	-- Source onEnd waits one second before countdown; Skip and failed playback release immediately.
+	local postRollMs = type(info) == "table" and tonumber(info.postRollMs) or 0
+	if postRollMs == nil or postRollMs ~= postRollMs or math.abs(postRollMs) == math.huge then postRollMs = 0 end
+	postRollMs = math.clamp(postRollMs, 0, 30000)
+	if completed and not skipped and not cancelled and postRollMs > 0 then
+		local postRollStarted = os.clock()
+		local deadline = postRollStarted + postRollMs / 1000
+		state.postRollActive = true
+		if type(report) == "table" then report.postRollActive = true end
+		while ctx.alive and activeCtx == ctx and ctx.pilotState == state and state.postRollActive do
+			local remaining = deadline - os.clock()
+			if remaining <= 0 then break end
+			task.wait(math.min(0.02, remaining))
+		end
+		local owned = ctx.alive and activeCtx == ctx and ctx.pilotState == state and state.postRollActive
+		state.postRollActive = false
+		if type(report) == "table" then
+			report.postRollActive = false
+			report.postRollElapsedMs = math.floor((os.clock() - postRollStarted) * 1000 + 0.5)
+			report.postRollCompleted = owned and os.clock() >= deadline
+			report.postRollCancelled = not owned
+		end
+	end
 end
 
 local function clearSpriteStage(ctx: any)
@@ -4337,6 +4499,81 @@ local function gameplayValue(rows: any, ms: number, fallback: any): any
 	return value
 end
 
+local SongHealth = {}
+
+function SongHealth.gainBlocked(gate: any, ms: number, current: number): boolean
+	local active = false
+	for _, change in ipairs(gate.domain) do
+		if ms < change[1] then break end
+		active = change[2]
+	end
+	return active and current > gate.stopThreshold
+end
+
+function SongHealth.advance(frame: any, program: any, ms: number, current: number): number
+	-- Psych runs onUpdate with the last published step, then advances the beat before judging notes.
+	local previous = frame.ms
+	local updateMs = if previous == nil or ms < previous then ms else previous
+	frame.ms = ms
+	if program.gainGate then
+		frame.blocked = SongHealth.gainBlocked(program.gainGate, updateMs, current)
+	end
+	local drain = program.updateDrain
+	if drain and updateMs >= drain.startMs and updateMs < drain.endMs and current > drain.stopThreshold then
+		current -= drain.amount
+	end
+	local reset = program.stepReset
+	if reset then
+		for _, window in ipairs(reset.windows) do
+			if updateMs >= window[1] and updateMs < window[2] then current = reset.value break end
+		end
+	end
+	local beat = program.beatAssignment
+	if beat and updateMs >= beat.startMs and updateMs < beat.endMs and ms > updateMs then
+		for _, window in ipairs(beat.windows) do
+			if ms < window[1] then break end
+			if updateMs < window[1] and ms < window[2] then
+				local sample = if frame.random then frame.random() else math.random()
+				current = beat.minimum + sample * (beat.maximum - beat.minimum)
+				break
+			end
+		end
+	end
+	return current
+end
+
+function SongHealth.update(ctx: any)
+	local program = ctx.gameplay.health
+	if not ctx.alive or ctx.phase ~= "playing" or not program
+		or not (program.updateDrain or program.stepReset or program.beatAssignment or program.gainGate) then return end
+	local globals = ctx.refs.globals
+	local player = globals.songPlayer
+	local ms = nowMs(ctx)
+	if ms < 0 then ctx.healthFrame = nil return end
+	if type(player) == "table" and player.paused then
+		if ctx.healthFrame and ctx.healthFrame.ms ~= ms then ctx.healthFrame = nil end
+		return
+	end
+	ctx.healthFrame = ctx.healthFrame or {}
+	local current = globals.getHealthStats().currentHealth
+	local result = SongHealth.advance(ctx.healthFrame, program, ms, current)
+	if result ~= current then globals.setHealth(result) end
+end
+
+function SongHealth.suppressGain(ctx: any, ms: number, current: number): boolean
+	local program = ctx.gameplay.health
+	if program and program.gainGate then
+		local frame = ctx.healthFrame
+		if not frame or frame.blocked == nil or frame.ms > ms then
+			frame = {ms = ms, blocked = SongHealth.gainBlocked(program.gainGate, ms, current)}
+			ctx.healthFrame = frame
+		end
+		return frame.blocked
+	end
+	local limit = gameplayValue(ctx.gameplay.gainLimit, ms, nil)
+	return limit ~= nil and current > limit[2]
+end
+
 local function showCustardFeedback(ctx: any)
 	local custard = ctx.gameplay.custard
 	if custard == nil then return end
@@ -4390,27 +4627,322 @@ local function syncGameplay(ctx: any, ms: number)
 	local custard = rules.custard
 	if custard ~= nil and ms >= custard.ending and ctx.ending == nil then
 		ctx.ending = if ctx.collected == custard.goal then "good" else "bad"
+		ctx.rep.gameplay.collectedAtDecision = ctx.collected
 		if ctx.ending == "bad" then globals.setHealth(0.01) end
 		ctx.rep.gameplay.ending = ctx.ending
 	end
 end
 
 local function restoreGameplayHealth(ctx: any)
+	ctx.healthFrame = nil
 	for note, previous in pairs(ctx.pendingGains or {}) do
 		note.hitHealth = previous
 		ctx.pendingGains[note] = nil
 	end
 	local override = ctx.nativeDrainOverride
 	if override ~= nil then
-		override.stats.allowHealthDrain = override.before
+		if ctx.refs.globals.getHealthStats() == override.stats and override.stats.allowHealthDrain == false then
+			override.stats.allowHealthDrain = override.before
+		end
 		ctx.nativeDrainOverride = nil
 	end
+end
+
+local NoteVisuals = {}
+
+function NoteVisuals.prepare(ctx: any, diff: any, speed: number)
+	local source, rules = diff.sourceSha256, ctx.gameplay.gimmicks
+	if type(rules) ~= "table" then return end
+	local state: any = {rules = {}, owned = {}, labels = {}, targets = {}, speed = speed, key = "PFNNotes:" .. tostring(ctx)}
+	local function accept(name: string, digest: string, kind: string, side: string): any
+		local rule = rules[name]
+		if type(rule) == "table" and rule.type == name and rule.sourceSha256 == digest
+			and rule.kind == kind and rule.side == side then return rule end
+		return nil
+	end
+	if source == "505a5a383c938c827e7766b9f88abf070b537a702e25c599049ca2503d85b43a" then
+		local rule = accept("CustardNote", "f1908b5994ad38c5b3ff522ac29a0cbc6395d45a34a5946e30de8236e91bb240", "collect", "player")
+		if not rule or rule.noAnimation ~= true or rule.headsOnly ~= true or rule.scale ~= 0.7
+			or rule.headImage ~= "Assets/Notes/CustardNote.png" or rule.headWidth ~= 152 or rule.headHeight ~= 152
+			or type(rule.targets) ~= "table" or #rule.targets ~= 10 then return end
+		for _, target in ipairs(rule.targets) do
+			if type(target) ~= "table" or type(target[1]) ~= "number" or not (target[1] >= 0 and target[1] < math.huge)
+				or type(target[2]) ~= "number" or target[2] % 1 ~= 0 or target[2] < 0 or target[2] > 3
+				or state.targets[target[1]] ~= nil then return end
+			state.targets[target[1]] = target[2]
+		end
+		state.rules.CustardNote = rule
+	elseif source == "c7119ae2f60f9364c33879cd24934e4784c526d770f6ac3c14b1ffee4782b998" then
+		local switch = accept("SwicthYtrolled", "ad58fe18c5af9ebb31983525515dec68189031a341f0db40face2bd03dd8f068", "motion", "both")
+		local fast = accept("GoFasttrolled", "36bc91ea08fd84fc3d1824f1c390218368e4a8d569b019906ca2b7764b78bc02", "motion", "both")
+		if switch and switch.offsetY == -360 and switch.angle == -360 and switch.returnMs == 950
+			and switch.rate == 6 and switch.maxRatio == 1 then state.rules.SwicthYtrolled = switch end
+		if fast and fast.offsetY == 4160 and fast.angle == 0 and fast.returnMs == 900
+			and fast.rate == 10 and fast.maxRatio == 4 then state.rules.GoFasttrolled = fast end
+		state.motion = true
+	elseif source == "5955dfa3cdd96f4362672aef0923652304105564aebb2028b905abe7c7c87725" then
+		local hash = "62f2d5d3c96dec9803af74d49ab717d5741aca55eb40f75186093b69a8b6a29d"
+		for name, kind in pairs({["No Animation"] = "singer", ["GF Sing"] = "appearance"}) do
+			local rule = accept(name, hash, kind, "opponent")
+			if rule and rule.alpha == 0.3 then state.rules[name] = rule end
+		end
+		state.singers = {["No Animation"] = "Yellow"}
+	elseif source == "4c96dca5a987711e33135b6fa026e75e392878046ba76b001fb964f2c42c3d0a" then
+		local rule = accept("No Animation", "a6548fd4d3b49efb5df8c37a796e8fb18e4d7ef7f74e3f5bf270b3494997d621", "appearance", "player")
+		if rule and rule.alpha == 1 then state.rules["No Animation"] = rule end
+	elseif source == "8e7da24a4c3778b56c787029b57ec436e1f220b1e40a0a945477cba8afba5108"
+		or source == "649fd558651b9b108a3e3a11602e40d1ba6137cd0186c1b2013774929fb993b1"
+		or source == "08a10594dc0a2a88f38d30a491845cd70533869e01c8e07061432fc4b0d6c8f5" then
+		local rule = accept("alt2", "407d8e3ee58e4ca18d0bc3ea149af9a9a144f514b3d143f5eb5dbd7b90264b3b", "singer", "opponent")
+		if rule and rule.animSuffix == "-alt2" then state.rules.alt2 = rule end
+		state.singers = {alt2 = "dad"}
+	elseif source == "30ded999fa318bd7d4ecd945a89b7cff1028f9a91afc1d7a0cc099118fa68f22" then
+		state.singers = {["GF Sing"] = "coppa", ["GRIM Sing"] = "grim", ["Kokorate Sing"] = "kokorate"}
+		for name in pairs(state.singers) do
+			state.rules[name] = accept(name, "2801dedc4576ee7a1b1734c3587ee693023bacc61fdbd991ef1e1ac3c245ccf9", "singer", "player")
+		end
+	elseif source == "a66249d9f3abe2a830ba5e050ff2e296658bdaa415fe6ccde110800ae234b108" then
+		state.singers = {["No Animation"] = "JJ"}
+		state.rules["No Animation"] = accept("No Animation", "b0f1ef9cd07596efa85c0316c4ffc0e4ddafade421b7c80021096229c99a6777", "singer", "opponent")
+	end
+	if next(state.rules) then
+		state.report = {bound = 0, active = 0, custardHeads = 0, singerPlays = 0, unavailableSingers = {}}
+		ctx.rep.noteVisuals = state.report
+		ctx.noteVisuals = state
+	end
+end
+
+function NoteVisuals.match(state: any, note: any, playerLine: any): any
+	local raw = note.rawData
+	local rule = type(raw) == "table" and state.rules[raw[4]]
+	if not rule or not playerLine or not note.strumLine or type(raw[1]) ~= "number" then return nil end
+	local player = note.strumLine == playerLine
+	if rule.side ~= "both" and (rule.side == "player") ~= player then return nil end
+	if rule.kind == "collect" then
+		if note.sustainNote or note.isSustain or raw[3] ~= 0 or note.strumTime ~= raw[1]
+			or type(raw[2]) ~= "number" or state.targets[raw[1]] ~= raw[2] % 4 then return nil end
+	elseif note.sustainNote and rule.kind == "motion" and rule.holdPolicy ~= "followHead" then
+		return nil
+	end
+	return rule
+end
+
+function NoteVisuals.motion(rule: any, remaining: number, speed: number, down: boolean): (number, number)
+	if remaining <= 0 or not (speed > 0 and speed < math.huge) then return 0, 0 end
+	local window = rule.returnMs / math.max(0.01, speed)
+	local weight = 1
+	if remaining < window then
+		-- Match the rehearsal's song-clock return across seeks, pauses and playback rates.
+		local decay = 1 - math.clamp(rule.rate / 60, 0, rule.maxRatio)
+		local endWeight = decay ^ (window * 0.06)
+		if endWeight >= 1 then return 0, 0 end
+		weight = (decay ^ ((window - remaining) * 0.06) - endWeight) / (1 - endWeight)
+	end
+	return (if down then -rule.offsetY else rule.offsetY) * weight, rule.angle * weight
+end
+
+function NoteVisuals.release(state: any, note: any)
+	local entry = state.owned[note]
+	if not entry then return end
+	if entry.silent and note.playAnim == false and not (type(note.rawData) == "table" and note.rawData[4] == "No Animation") then
+		note.playAnim = entry.playAnim
+	end
+	entry.silent = false
+	if entry.skin then
+		if note.curAnimData == entry.skin then note.curAnimData = entry.beforeSkin end
+		if note.contentOverride == state.content then note.contentOverride = entry.override end
+		if note.imageColor == entry.white then note.imageColor = entry.color end
+		-- The renderer can return Obj to a pool before the next post-update.
+		local label = entry.label
+		if state.labels[label] == note and label.ImageContent == state.content then
+			if label.ImageRectSize == Vector2.zero then label.ImageRectSize = entry.size end
+			if label.ImageRectOffset == Vector2.zero then label.ImageRectOffset = entry.offset end
+			if label.ImageColor3 == entry.white then label.ImageColor3 = entry.tint end
+			label.ImageContent = entry.image
+		end
+		if state.labels[label] == note then state.labels[label] = nil end
+	end
+	entry.dy, entry.rotation, entry.opacity = 0, 0, 1
+	for channel, fn in pairs(entry.channels) do
+		if entry.offsets.get(channel, state.key) == fn then entry.offsets.set(channel, state.key, nil) end
+	end
+	state.owned[note] = nil
+	state.report.active -= 1
+end
+
+function NoteVisuals.bind(state: any, note: any, rule: any): any
+	local offsets = note.offsets
+	if note.Obj and state.labels[note.Obj] then NoteVisuals.release(state, state.labels[note.Obj]) end
+	local entry: any = {raw = note.rawData, time = note.rawData[1], tail = not not note.sustainNote, rule = rule, offsets = offsets,
+		label = note.Obj, channels = {}, dy = 0, rotation = 0, opacity = 1}
+	state.owned[note] = entry
+	state.report.active += 1
+	state.report.bound += 1
+	local function channel(name: string, fn: any)
+		if offsets and type(offsets.get) == "function" and type(offsets.set) == "function" and offsets.get(name, state.key) == nil then
+			entry.channels[name] = fn
+			offsets.set(name, state.key, fn)
+		end
+	end
+	if rule.kind == "collect" then
+		entry.silent, entry.playAnim = true, note.playAnim
+		note.playAnim = false
+		local label, anim = note.Obj, note.curAnimData
+		if not state.content or not label or not anim or not anim.Frames or #anim.Frames == 0 then return entry end
+		state.labels[label] = note
+		local size = Vector2.new(rule.headWidth, rule.headHeight)
+		-- Preserve frame count and timing, but never edit the skin's shared animation table.
+		local frame = {ImageContent = state.content, Size = Vector2.zero, Offset = Vector2.zero,
+			FrameSize = size, RawFrameSize = size, FrameOffset = Vector2.zero, Rotated = false,
+			_frameSizeX = size.X, _frameSizeY = size.Y, _rawFrameSizeX = size.X, _rawFrameSizeY = size.Y,
+			_frameOffsetX = 0, _frameOffsetY = 0}
+		local skin = table.clone(anim)
+		skin.Frames = table.create(#anim.Frames, frame)
+		skin.ImageContent, skin.FlipX, skin.FlipY = state.content, false, false
+		entry.image, entry.size, entry.offset, entry.tint = label.ImageContent, label.ImageRectSize, label.ImageRectOffset, label.ImageColor3
+		entry.beforeSkin, entry.override, entry.color = anim, note.contentOverride, note.imageColor
+		entry.white, entry.skin = Color3.new(1, 1, 1), skin
+		note.curAnimData, note.contentOverride, note.imageColor = skin, state.content, entry.white
+		channel("angle", function(base) return if entry.silent then 0 else base end)
+		state.report.custardHeads += 1
+	elseif rule.kind == "motion" then
+		channel("y", function(base) return base + entry.dy end)
+		if rule.angle ~= 0 and not note.sustainNote then
+			channel("angle", function(base) return base + entry.rotation end)
+		end
+	elseif rule.alpha == 0.3 or rule.alpha == 1 then
+		entry.opacity = rule.alpha
+		channel("alpha", function(base) return base * entry.opacity end)
+	end
+	return entry
+end
+
+function NoteVisuals.sync(ctx: any, ms: number)
+	local state, globals = ctx.noteVisuals, ctx.refs.globals
+	local speed, reduced = state.speed, false
+	if state.motion then
+		reduced = ctx.reducedMotion == true or game:GetService("GuiService").ReducedMotionEnabled
+		if type(globals.getSpeed) == "function" then speed = tonumber(globals.getSpeed()) or speed end
+	end
+	state.tick = (state.tick or 0) + 1
+	for _, note in pairs(globals.Notes or {}) do
+		if type(note) ~= "table" or note.alive == false or note._active == false or note.missed
+			or note.wasHit or (note.hit and not note.sustainNote) then continue end
+		local rule = NoteVisuals.match(state, note, globals.currentStrumline)
+		if not rule or (rule.kind == "motion" and reduced) then continue end
+		local entry = state.owned[note]
+		if rule.kind == "singer" and rule.alpha == nil and not entry then continue end
+		if entry and (entry.rule ~= rule or entry.raw ~= note.rawData or entry.time ~= note.rawData[1]
+			or entry.tail ~= (not not note.sustainNote)
+			or (entry.silent and not entry.skin and state.content and note.Obj and note.curAnimData
+				and note.curAnimData.Frames and #note.curAnimData.Frames > 0)
+			or entry.label ~= note.Obj or entry.offsets ~= note.offsets or (entry.skin and entry.skin ~= note.curAnimData)) then
+			NoteVisuals.release(state, note)
+			entry = nil
+		end
+		if not entry then entry = NoteVisuals.bind(state, note, rule) end
+		entry.tick = state.tick
+		if rule.kind == "motion" then
+			entry.dy, entry.rotation = NoteVisuals.motion(rule, entry.time - ms, speed, note.strumLine.Downscroll == true)
+		end
+	end
+	for note, entry in pairs(state.owned) do
+		if entry.tick ~= state.tick then NoteVisuals.release(state, note) end
+	end
+end
+
+function NoteVisuals.clear(ctx: any)
+	local state = ctx.noteVisuals
+	if not state then return end
+	local failure
+	for note in pairs(state.owned) do
+		local ok, err = pcall(NoteVisuals.release, state, note)
+		if not ok then failure = err end
+	end
+	if failure then error(failure) end
+	ctx.noteVisuals = nil
+end
+
+function NoteVisuals.finish(ctx: any)
+	local ok, err = pcall(NoteVisuals.clear, ctx)
+	if not ok then ctx.rep.noteVisualCleanupError = tostring(err) end
+end
+
+function NoteVisuals.sing(ctx: any, state: any, note: any, rule: any)
+	local globals = ctx.refs.globals
+	local side = note.charSide or note.side
+	local actors = {}
+	if rule.singer == "coppa" then
+		actors = {globals.GFCharacter}
+	elseif rule.singer == "dad" and note.strumLine.LinkedCharacter then
+		actors = {note.strumLine.LinkedCharacter}
+	elseif side and type(globals.getCharacters) == "function" then
+		actors = globals.getCharacters(side) or {}
+	end
+	local name = if rule.singer == "grim" then "golim" elseif rule.singer == "kokorate" then "namasute" else rule.singer
+	local direction = spriteAnimationName({dir = note.dir}, globals.Adapters or ctx.refs.modules.Adapters)
+	if not direction then return end
+	local suffix = if rule.type == "alt2" then "-alt2" else ""
+	local clip = direction .. suffix
+	for _, actor in pairs(actors) do
+		if type(actor.animations) ~= "table" or type(actor.Play) ~= "function" or actor.alive == false then continue end
+		if rule.singer ~= "dad" and rule.singer ~= "coppa"
+			and not (actor.charModel and actor.charModel.Name == name) then continue end
+		local hold = note.sustainNote and rule.holdPolicy == "preferHoldAnimation"
+		local key = if hold and actor.animations[clip .. "-hold"] then clip .. "-hold" else clip
+		if not actor.animations[key] then continue end
+		local track = actor.recentTrack
+		if not (hold and track and track.IsPlaying and (track == actor.animations[key] or track == actor.animations[key .. "-loop"])) then
+			if actor:Play(key) == false then continue end
+			state.report.singerPlays += 1
+		end
+		if rule.noAnimation == true or rule.type == "alt2" then
+			local entry = state.owned[note] or NoteVisuals.bind(state, note, rule)
+			if not entry.silent then entry.silent, entry.playAnim = true, note.playAnim end
+			note.playAnim = false
+		end
+		return
+	end
+	state.report.unavailableSingers[rule.singer] = true
+end
+
+function NoteVisuals.hit(state: any, note: any, ctx: any)
+	local current = NoteVisuals.match(state, note, ctx.refs.globals.currentStrumline)
+	local previous = state.owned[note]
+	if previous and (previous.rule ~= current or previous.raw ~= note.rawData or previous.time ~= note.rawData[1]
+		or previous.label ~= note.Obj or previous.offsets ~= note.offsets) then
+		NoteVisuals.release(state, note)
+	end
+	if current and current.kind == "collect" then
+		if not state.owned[note] then NoteVisuals.bind(state, note, current) end
+		note.playAnim = false
+	elseif current and current.kind == "singer" and note.shouldBeHitted ~= false and not note.hitCausesMiss
+		and not note.missed and state.singers[current.type] == current.singer then
+		NoteVisuals.sing(ctx, state, note, current)
+	end
+end
+
+function NoteVisuals.judge(ctx: any, note: any, fn: any)
+	if not ctx.alive or ctx ~= activeCtx then return end
+	local ok, err = pcall(fn, ctx.noteVisuals, note, ctx)
+	if not ok then ctx.rep.noteVisualError = tostring(err) end
 end
 
 local StageCallbacks: any = {}
 
 local function attachGameplayCallbacks(ctx: any): boolean
 	local globals = ctx.refs.globals
+	local health = ctx.gameplay.health
+	ctx.healthCallbacksRequired = (type(health) == "table"
+		and (#(health.opponentHit or {}) > 0 or #(health.noteMiss or {}) > 0
+			or health.updateDrain ~= nil or health.stepReset ~= nil or health.beatAssignment ~= nil or health.gainGate ~= nil))
+		or (type(health) ~= "table" and ctx.gameplay.drain ~= nil) or ctx.gameplay.gainLimit ~= nil
+		or ctx.gameplay.custard ~= nil or ctx.gameplay.spaceHeal ~= nil
+	local stats = globals.getHealthStats()
+	if ctx.nativeDrainOverride == nil then
+		ctx.nativeDrainOverride = { stats = stats, before = stats.allowHealthDrain }
+	end
+	stats.allowHealthDrain = false
 	local pack = nil
 	for _, candidate in ipairs(upvalueValues(globals.goodHit)) do
 		if type(candidate) == "table" and type(rawget(candidate, "_calls")) == "table"
@@ -4420,10 +4952,31 @@ local function attachGameplayCallbacks(ctx: any): boolean
 		end
 	end
 	if pack == nil then return false end
-	if type(ctx.gameplay.drain) == "table" and #ctx.gameplay.drain > 0 then
-		local stats = globals.getHealthStats()
-		ctx.nativeDrainOverride = { stats = stats, before = stats.allowHealthDrain }
-		stats.allowHealthDrain = false
+	local function applyHealthHandlers(handlers: any, note: any)
+		if not handlers or #handlers == 0 then return end
+		local ms = nowMs(ctx)
+		if (health.updateDrain or health.gainGate) and (ms < 0
+			or (type(globals.songPlayer) == "table" and globals.songPlayer.paused)) then return end
+		for _, handler in ipairs(handlers) do
+			local rawData = note.rawData
+			local noteType = if type(rawData) == "table" then rawData[4] else nil
+			if handler.headsOnly and note.sustainNote then continue end
+			if handler.excludeNoteType ~= nil and noteType == handler.excludeNoteType then continue end
+			if handler.excludeOpponentIcon ~= nil then
+				local excluded = if health.sourceOpponentIcon ~= nil
+					then health.sourceOpponentIcon == handler.excludeOpponentIcon else ctx.opponentSans
+				if excluded then continue end
+			end
+			local row = gameplayValue(handler.amounts, ms, nil)
+			local amount = if row ~= nil then row[2] else handler.amount
+			local current = globals.getHealthStats().currentHealth
+			if type(amount) == "number" and amount ~= 0
+				and (handler.stopThreshold == nil or current > handler.stopThreshold) then
+				local result = current - amount
+				if handler.clampMinimum ~= nil then result = math.max(handler.clampMinimum, result) end
+				globals.setHealth(result)
+			end
+		end
 	end
 	local function animate(note: any)
 		local name = spriteAnimationName(note, globals.Adapters or ctx.refs.modules.Adapters)
@@ -4441,20 +4994,30 @@ local function attachGameplayCallbacks(ctx: any): boolean
 		playSpriteAnimation(ctx, side, name, singDuration * 15000 / bpm)
 	end
 	local callbacks = {
+		onUpdate = function() SongHealth.update(ctx) end,
 		onBeatHit = function(beat: number)
 			if ctx.alive and ctx.stageCallbacks ~= nil then StageCallbacks.beat(ctx, beat) end
 		end,
 		onUpdatePost = function()
+			if ctx.alive and ctx.noteVisuals and activeCtx == ctx then
+				local ok, err = pcall(NoteVisuals.sync, ctx, nowMs(ctx))
+				if not ok then
+					ctx.rep.noteVisualError = tostring(err)
+					NoteVisuals.finish(ctx)
+				end
+			end
 			if ctx.alive and ctx.stageCallbacks ~= nil then StageCallbacks.sync(ctx, nowMs(ctx)) end
 		end,
 		onPlayerNoteHit = function(note: any)
 			if not ctx.alive then return end
+			if ctx.noteVisuals then NoteVisuals.judge(ctx, note, NoteVisuals.hit) end
 			local successfulHit = note.shouldBeHitted ~= false and note.hitCausesMiss ~= true
 			if successfulHit then
 				animate(note)
-				local limit = gameplayValue(ctx.gameplay.gainLimit, nowMs(ctx), nil)
-				local stats = globals.getHealthStats()
-				if limit ~= nil and stats.currentHealth > limit[2] and type(note.hitHealth) == "number" then
+			end
+			if not (not note.shouldBeHitted and note.hitCausesMiss) then
+				if (ctx.gameplay.gainLimit or (health and health.gainGate)) and type(note.hitHealth) == "number" and note.hitHealth > 0
+					and SongHealth.suppressGain(ctx, nowMs(ctx), globals.getHealthStats().currentHealth) then
 					ctx.pendingGains[note] = note.hitHealth
 					note.hitHealth = 0
 					task.defer(function()
@@ -4469,10 +5032,12 @@ local function attachGameplayCallbacks(ctx: any): boolean
 			local custard = ctx.gameplay.custard
 			local rawData = note.rawData
 			if successfulHit and custard ~= nil and type(rawData) == "table" and rawData[4] == "CustardNote"
-				and not note.sustainNote and ctx.ending == nil and nowMs(ctx) < custard.ending then
-				local rawLane = tonumber(rawData[2])
-				local key = rawLane and (tostring(note.strumTime) .. ":" .. tostring(rawLane % 4)) or ""
+				and type(rawData[1]) == "number" and type(rawData[2]) == "number" and rawData[3] == 0
+				and not note.sustainNote and not note.isSustain then
+				local key = tostring(rawData[1]) .. ":" .. tostring(rawData[2] % 4)
 				if ctx.custardNotes[key] and not ctx.custardTaken[key] then
+					local hitMs = nowMs(ctx)
+					if hitMs >= custard.ending and not ctx.ending then syncGameplay(ctx, hitMs) end
 					ctx.custardTaken[key] = true
 					ctx.collected += 1
 					local stats = globals.getHealthStats()
@@ -4483,6 +5048,7 @@ local function attachGameplayCallbacks(ctx: any): boolean
 			end
 		end,
 		onPlayerNoteHitPost = function(note: any)
+			if ctx.noteVisuals and not note.sustainNote then NoteVisuals.judge(ctx, note, NoteVisuals.release) end
 			local previous = ctx.pendingGains[note]
 			if previous ~= nil then
 				note.hitHealth = previous
@@ -4491,18 +5057,27 @@ local function attachGameplayCallbacks(ctx: any): boolean
 		end,
 		onOpponentNoteHit = function(note: any)
 			if not ctx.alive then return end
+			if ctx.noteVisuals and (ctx.noteVisuals.singers or ctx.noteVisuals.owned[note]) then
+				NoteVisuals.judge(ctx, note, NoteVisuals.hit)
+			end
 			animate(note)
-			if ctx.gameplay.drain ~= nil and note.playAnim ~= false then
+			if type(health) == "table" then
+				applyHealthHandlers(health.opponentHit, note)
+			elseif ctx.gameplay.drain ~= nil then
 				local drain = gameplayValue(ctx.gameplay.drain, nowMs(ctx), nil)
 				local stats = globals.getHealthStats()
 				if drain ~= nil and stats.currentHealth > drain[3] then
-					globals.setHealth(math.max(drain[3], stats.currentHealth - drain[2]))
+					globals.setHealth(stats.currentHealth - drain[2])
 				end
 			end
 		end,
+		onNoteMiss = function(note: any)
+			if ctx.alive and type(health) == "table" then applyHealthHandlers(health.noteMiss, note) end
+			if ctx.noteVisuals then NoteVisuals.judge(ctx, note, NoteVisuals.release) end
+		end,
 	}
-	pack:add(callbacks)
 	ctx.gameplayPack, ctx.gameplayCallbacks = pack, callbacks
+	pack:add(callbacks)
 	local spaceHeal = tonumber(ctx.gameplay.spaceHeal)
 	if spaceHeal ~= nil and spaceHeal > 0 then
 		ctx.gameplayInputConnection = game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
@@ -4980,7 +5555,7 @@ local function restoreCustomStage(ctx: any)
 			setPilotAttr(ctx, attrName, nil)
 		end
 		clearPilotStage(ctx)
-		for _, info in ipairs({ ctx.pilotInfo, ctx.preRollInfo }) do
+		for _, info in pairs({ ctx.pilotInfo, ctx.preRollInfo }) do
 			if type(info) == "table" and type(info.report) == "table" then
 				info.report.active = false
 				info.report.stopped = true
@@ -4995,6 +5570,10 @@ local function restoreCustomStage(ctx: any)
 		ctx.cueContainer = nil
 	end
 	ctx.stageCueObjects = nil
+	if ctx.filmPlane then
+		ctx.filmPlane:Destroy()
+		ctx.filmPlane, ctx.filmSurface = nil, nil
+	end
 	ctx.stageMapName = nil
 	restoreStageBackground(ctx)
 	restoreLobbyPark(ctx)
@@ -5289,51 +5868,497 @@ local function chatClear(ctx: any)
 	ctx.chatLines = {}
 end
 
+local function sourcePlayerAlphaValue(cues: any, ms: number, quadIn: boolean?, lane: number?): number
+	if #cues == 0 then return 1 end
+	local value, origin, target, started, duration = 1, 1, 1, 0, 0
+	local function sample(time: number): number
+		if duration <= 0 or time >= started + duration then return target end
+		local progress = math.clamp((time - started) / duration, 0, 1)
+		local eased = if lane then progress elseif quadIn then progress * progress else math.sin(progress * math.pi / 2)
+		return origin + (target - origin) * eased
+	end
+	for _, cue in ipairs(cues) do
+		local time = cue.time + (if lane and cue.alpha == 1 then lane * 100 else 0)
+		if time > ms then break end
+		value = sample(time)
+		origin, target, started, duration = value, cue.alpha, time, cue.duration
+	end
+	return sample(ms)
+end
+
+local LaneEffects = {channels = {"x", "y", "alpha"}}
+
+-- The converter coalesces stacked Stahen0 cues and drops gaz's first argument.
+-- Each reviewed chart lists its pulse count and the inclusive ranges at 10% white.
+LaneEffects.brightPulses = {
+	["5ba5d6a9dcbe6f432e47d500cb806754d60280389f905ebb85b1ca9a351fc054"] = {199, 129, 169},
+	["bee7c3253e3f5345341389c667e0a26175d372935b914ff03713e1f294eb5e51"] = {150, 14, 21, 36, 66, 68, 150},
+	["309f23b97412275df82b86f6321f105d8a752e5c9ba36ff61e6e8eaa7337425e"] = {500, 39, 194, 255, 474},
+	["77f57ab6bfac8d1acfd08f6dc9e82f6e5f8b9cac83c64dc74116840067bad994"] = {270, 63, 100, 223, 261},
+	["292b9d393210fb28c4f5f2dd751b1e2f5f76da4a703698d8f104a46adfc61a6a"] = {376, 106, 173, 192, 258, 300, 367},
+}
+
+function LaneEffects.pulses(decoded: any, profile: any): any
+	local cues = {}
+	for _, group in ipairs(decoded.song.events or {}) do
+		for _, event in ipairs(group[2] or {}) do
+			if event[1] == "Add Camera Zoom" and event[2] == 0.02 and event[3] == 0 then
+				table.insert(cues, {t = group[1], alpha = 0.05})
+				break
+			end
+		end
+	end
+	if #cues ~= profile[1] then return nil end
+	table.sort(cues, function(a, b) return a.t < b.t end)
+	for i = 2, #profile, 2 do
+		for index = profile[i], profile[i + 1] do cues[index].alpha = 0.1 end
+	end
+	return cues
+end
+
+function LaneEffects.plan(ctx: any, diffEntry: any, decoded: any): any
+	local rules, source = ctx.gameplay, diffEntry.sourceSha256
+	local plan: any = {hideOpponent = rules.hideOpponent == true}
+	if rules.centered == true and source == "539d50f35d6849a7df52d3c48f7325af70273815e30e3e4fcef748fdb804c164" then
+		plan.playerX = 4
+	end
+	local wave = rules.laneWave
+	if source == "3f25117ba2c81dba2fa948323917d62afefb2f9a678404e2b7eb23ca96f4f879"
+		and type(wave) == "table" and type(wave[1]) == "number" and type(wave[2]) == "number"
+		and wave[1] >= 0 and wave[1] < wave[2] and wave[2] < math.huge and wave[3] == 10 and wave[4] == 0.25 then
+		plan.wave = wave
+	end
+	local shake = rules.laneShake
+	if (source == "b2e35c54c7e60a820a6c207457a2a8e308f0829354f850638aeb3f28d717ebcf"
+		or source == "3abd07cb0a85b5a2bd9e3d45ed4da2ad486806f20260287257f6ae50d8dd3b09")
+		and type(shake) == "table" and #shake == 4 then
+		-- Shatan's last exported zero marks step 1536, when the source switches to 1 in 6.
+		local phases, last = {}, -1
+		for i, limits in ipairs({{-1, 2, 5}, {-2, 3, 4}, {-3, 5, 2}, {-1, 5, 6}}) do
+			local row = shake[i]
+			if type(row) ~= "table" or type(row[1]) ~= "number" or not (row[1] > last and row[1] < math.huge)
+				or (row[2] ~= limits[2] and not (i == 4 and row[2] == 0)) then break end
+			last = row[1]
+			phases[i] = {t = last, low = limits[1], high = limits[2], chance = limits[3]}
+		end
+		if #phases == 4 then plan.shake = phases end
+	end
+	local profile = LaneEffects.brightPulses[source]
+	if rules.lightPulse == true and profile then
+		plan.pulses = LaneEffects.pulses(decoded, profile)
+		if not plan.pulses then ctx.rep.lightPulseError = "Stahen0 pulse count changed" end
+	end
+	if plan.hideOpponent or plan.playerX or plan.wave or plan.shake or plan.pulses then return plan end
+	return nil
+end
+
+function LaneEffects.create(ctx: any): any
+	local state: any = {plan = ctx.lanePlan, owned = {}, slots = {}, key = "PFNLanes:" .. tostring(ctx), frame = 0}
+	if not (state.plan.hideOpponent or state.plan.wave or state.plan.shake or state.plan.playerX) then return state end
+	for i = 0, 7 do
+		local slot: any = {dx = 0, dy = 0}
+		state.slots[i] = slot
+		if i < 4 and state.plan.hideOpponent then
+			slot.hidden = true
+			slot.alpha = function(base: number) return if slot.hidden then 0 else base end
+		else
+			if i >= 4 and (state.plan.playerX or state.plan.shake) then
+				slot.x = function(base: number) return base + slot.dx end
+			end
+			if state.plan.wave or (i >= 4 and state.plan.shake) then
+				slot.y = function(base: number) return base + slot.dy end
+			end
+		end
+	end
+	return state
+end
+
+function LaneEffects.sample(ctx: any, state: any, ms: number, reduced: boolean)
+	local plan = state.plan
+	local wave = plan.wave
+	local phase = if not reduced and plan.shake then StageScenery.at(plan.shake, ms) else nil
+	local angle = nil
+	if not reduced and wave and ms >= wave[1] and ms < wave[2] then
+		local bpm = ctx.bpm
+		for _, tempo in ipairs(ctx.stageTempo or {}) do
+			if tempo.startTime > ms then break end
+			bpm = tempo.bpm
+		end
+		angle = ms / 900 * (bpm / 50)
+	end
+	-- One shared roll per 60 Hz song tick keeps all four lanes in phase across seeks.
+	local tick = math.floor(ms * 60 / 1000)
+	local seed = (tick * (tick + 31) + 1) * 48271 % 2147483647
+	local function draw(n: number): number
+		seed = seed * 48271 % 2147483647
+		return math.floor(seed / 2147483647 * n)
+	end
+	local impulse = phase and draw(phase.chance) == 0
+	for i = 0, 7 do
+		local slot = state.slots[i]
+		slot.dx = if i >= 4 then plan.playerX or 0 else 0
+		slot.dy = if angle then wave[3] * math.cos((angle + i * wave[4]) * math.pi) else 0
+		if impulse and i >= 4 then
+			local count = phase.high - phase.low + 1
+			slot.dx += phase.low + draw(count)
+			slot.dy += phase.low + draw(count)
+		end
+	end
+end
+
+function LaneEffects.pulse(globals: any, state: any, ms: number, reduced: boolean)
+	local cue = if not reduced and (not globals.Settings or globals.Settings.CameraFlash ~= false)
+		then StageScenery.at(state.plan.pulses, ms) else nil
+	local alpha = if cue then cue.alpha * math.max(0, 1 - (ms - cue.t) / 200) else 0
+	if alpha <= 0 or not globals.Underlay then
+		if state.flash then state.flash.Visible = false end
+		return
+	end
+	if not state.flash then
+		local frame = Instance.new("Frame")
+		state.flash = frame
+		frame.Name = "PFNStagePulse"
+		frame.Size = UDim2.fromScale(1, 1)
+		frame.BorderSizePixel = 0
+		frame.BackgroundColor3 = Color3.new(1, 1, 1)
+		frame.ZIndex = 2
+	end
+	state.flash.BackgroundTransparency = 1 - alpha
+	state.flash.Visible = true
+	if state.flash.Parent ~= globals.Underlay then state.flash.Parent = globals.Underlay end
+end
+
+function LaneEffects.release(state: any, offsets: any, entry: any)
+	for _, channel in ipairs(LaneEffects.channels) do
+		local fn = entry.slot[channel]
+		if fn and offsets.get(channel, state.key) == fn then offsets.set(channel, state.key, nil) end
+	end
+	state.owned[offsets] = nil
+end
+
+function LaneEffects.sync(ctx: any, state: any, ms: number)
+	local globals, plan = ctx.refs.globals, state.plan
+	local reduced = ctx.phase ~= "playing" or ctx.reducedMotion == true
+		or ((plan.wave or plan.shake or plan.pulses) and game:GetService("GuiService").ReducedMotionEnabled)
+	if plan.pulses then
+		LaneEffects.pulse(globals, state, ms, reduced)
+	end
+	if not state.slots[0] then return end
+	if plan.wave or plan.shake or plan.playerX then LaneEffects.sample(ctx, state, ms, reduced) end
+	state.frame += 1
+	-- Notes inherit raw strum.x/y, so each sprite needs exactly one copy of the visual offset.
+	for _, group in ipairs({globals.Strums, globals.Notes}) do
+		for _, sprite in pairs(group) do
+			if type(sprite) ~= "table" or not sprite.strumLine or not globals.currentStrumline then continue end
+			local player = sprite.strumLine == globals.currentStrumline
+			local lane = (sprite.strum and sprite.strum.lane) or sprite.lane or sprite.noteData
+			if not player and plan.hideOpponent then lane = 0 end
+			if type(lane) ~= "number" or lane < 0 or lane > 3 then continue end
+			local slot = state.slots[lane + (if player then 4 else 0)]
+			if not slot or not (slot.alpha or slot.x or slot.y) then continue end
+			local offsets = sprite.offsets
+			if type(offsets) ~= "table" or type(offsets.set) ~= "function" or type(offsets.get) ~= "function" then
+				error("native lane sprite offsets unavailable")
+			end
+			local entry = state.owned[offsets]
+			if not entry or entry.slot ~= slot then
+				if entry then LaneEffects.release(state, offsets, entry) end
+				entry = {slot = slot}
+				state.owned[offsets] = entry
+			end
+			for _, channel in ipairs(LaneEffects.channels) do
+				if slot[channel] and offsets.get(channel, state.key) == nil then
+					offsets.set(channel, state.key, slot[channel])
+				end
+			end
+			entry.frame = state.frame
+		end
+	end
+	for offsets, entry in pairs(state.owned) do
+		if entry.frame ~= state.frame then LaneEffects.release(state, offsets, entry) end
+	end
+end
+
+function LaneEffects.clear(state: any)
+	-- A failed removal can be retried after the results screen opens.
+	for _, slot in pairs(state.slots) do slot.dx, slot.dy, slot.hidden = 0, 0, false end
+	if state.flash then state.flash:Destroy(); state.flash = nil end
+	for offsets, entry in pairs(state.owned) do LaneEffects.release(state, offsets, entry) end
+end
+
+function LaneEffects.releaseAlpha(state: any, keepFrame: number?)
+	for offsets, entry in pairs(state.owned) do
+		if entry.frame == keepFrame then continue end
+		if offsets.get("alpha", state.key) == entry.factor then
+			offsets.set("alpha", state.key, nil)
+		end
+		state.owned[offsets] = nil
+	end
+end
+
+local RenderedZoom = {}
+
+function LaneEffects.finish(ctx: any)
+	local state = ctx.sourcePlayerAlpha
+	if not state then return end
+	state.enabled = false
+	local ok, err = pcall(function()
+		if state.zoom then RenderedZoom.release(state.zoom, true) end
+		if state.lanes then LaneEffects.clear(state.lanes); state.lanes = nil end
+		LaneEffects.releaseAlpha(state)
+	end)
+	if not ok then ctx.rep.laneCleanupError = tostring(err) end
+end
+
+function RenderedZoom.prepare(ctx: any): any
+	local cues = ctx.renderedZoom
+	if cues == nil then return nil end
+	local midnight = ctx.zoomChartHash == "afb01488c574644b38f080231ab8f4240f2766205548987db3e5113da9f9bba5"
+	local yuh = ctx.zoomChartHash == "7d322deb0381541b0973b70594c584e72db34dac10987a1a175bbbca07ef4acf"
+	assert((midnight or yuh) and type(cues) == "table" and #cues > 0 and #cues <= 35, "invalid zoom track")
+	local last = -1
+	for _, cue in ipairs(cues) do
+		assert(type(cue) == "table" and type(cue.time) == "number" and cue.time >= 0
+			and cue.time >= last and cue.time < math.huge, "invalid zoom time")
+		last = cue.time
+		if midnight then
+			assert(#cues == 1 and cue.time == 0 and cue.op == "intro" and cue.ease == "cubeInOut"
+				and cue.sourceSha256 == "5e99ed9d8334cd6d90f71cf8f38656f7888d73c89c6af8492d90f5c06bb01307"
+				and cue.start == 0.5 and cue.target == 1.333333 and cue.secondsPerLeg == 10
+				and cue.returnToDefault == true, "invalid intro zoom")
+		else
+			assert(cue.sourceSha256 == "c503b98ebf3070cd5e8a52ea0cbdeda282a0862d1baf07d07540fe6483629e9f"
+				and (cue.op == "killTest" or (cue.op == "testZoom" and cue.ease == "cubeOut"
+					and cue.target == 1.0875 and cue.hudDelta == 0.01305 and cue.suspendBop == true
+					and type(cue.seconds) == "number" and math.abs(cue.seconds - 1/9) < 1e-8
+					and (cue.cancelAt == nil or (type(cue.cancelAt) == "number" and cue.cancelAt >= cue.time
+						and cue.cancelAt <= cue.time + cue.seconds * 1000)))), "invalid transient zoom")
+		end
+	end
+	local getCamera = ctx.refs.globals.getCamera
+	assert(type(getCamera) == "function", "rendered camera unavailable")
+	local world, hud = getCamera("camGame"), getCamera("camHUD")
+	assert(type(world) == "table" and type(world.zoom) == "number" and type(world.defaultZoom) == "number"
+		and (midnight or (type(hud) == "table" and type(hud.zoom) == "number")), "missing camera zoom")
+	return {cues = cues, world = world, hud = hud, getCamera = getCamera, index = 0}
+end
+
+function RenderedZoom.release(state: any, restore: boolean)
+	local function release(camera: any, base: any, last: any, bop: any)
+		if bop ~= nil and camera.cameraBeatZoom == 0 then camera.cameraBeatZoom = bop end
+		if restore and last ~= nil and camera.zoom == last then camera.zoom = base end
+	end
+	release(state.world, state.worldBase, state.lastWorld, state.worldBop)
+	release(state.hud, state.hudBase, state.lastHud, state.hudBop)
+	state.worldBop, state.hudBop = nil, nil
+	state.lastWorld, state.lastHud = nil, nil
+	state.current = nil
+end
+
+function RenderedZoom.sync(state: any, ms: number, reduced: boolean)
+	local world, hud = state.world, state.hud
+	if reduced or state.getCamera("camGame") ~= world or state.getCamera("camHUD") ~= hud then
+		RenderedZoom.release(state, true)
+		state.index = 0
+		return
+	end
+	local cues, index = state.cues, state.index
+	if index > 0 and ms < cues[index].time then
+		RenderedZoom.release(state, true)
+		index = 0
+	end
+	while cues[index + 1] and cues[index + 1].time <= ms do index += 1 end
+	state.index = index
+	local cue = cues[index]
+	if not cue then return end
+	local intro = cue.op == "intro"
+	if cue.op == "killTest" or (cue.cancelAt and ms >= cue.cancelAt) then
+		-- A separate pulse can arrive on the same frame as killTest.
+		if state.current then RenderedZoom.release(state, false) end
+		return
+	end
+	local duration = if intro then cue.secondsPerLeg * 2000 else cue.seconds * 1000
+	local elapsed = ms - cue.time
+	if state.current ~= cue then
+		if state.current then RenderedZoom.release(state, false) end
+		if elapsed >= duration then return end
+		state.current, state.worldBase, state.returnZoom = cue, world.zoom, nil
+		if not intro then
+			state.hudBase = hud.zoom
+			state.worldBop, state.hudBop = world.cameraBeatZoom, hud.cameraBeatZoom
+			if state.worldBop ~= nil then world.cameraBeatZoom = 0 end
+			if state.hudBop ~= nil then hud.cameraBeatZoom = 0 end
+		end
+	end
+	local t = math.clamp(elapsed / duration, 0, 1)
+	if intro then
+		local returning = t >= 0.5
+		if returning and state.returnZoom == nil then state.returnZoom = world.defaultZoom end
+		local from = if returning then cue.target else cue.start
+		local to = if returning then state.returnZoom else cue.target
+		local u = if returning then 2*t - 1 else 2*t
+		local progress = if u < 0.5 then 4*u^3 else 1 - 4*(1-u)^3
+		state.lastWorld = from + (to - from) * progress
+	else
+		local progress = 1 - (1-t)^3
+		state.lastWorld = state.worldBase + (cue.target - state.worldBase) * progress
+		state.lastHud = state.hudBase + cue.hudDelta * progress
+		hud.zoom = state.lastHud
+	end
+	world.zoom = state.lastWorld
+	if t >= 1 then RenderedZoom.release(state, false) end
+end
+
+local function syncSourcePlayerAlpha(ctx: any)
+	local state = ctx.sourcePlayerAlpha
+	if state == nil or not state.enabled then return end
+	local ms = nowMs(ctx)
+	if state.zoom then
+		RenderedZoom.sync(state.zoom, if ctx.phase == "preparing" then 0 else math.max(0, ms), ctx.reducedMotion == true)
+	end
+	if state.lanes then LaneEffects.sync(ctx, state.lanes, ms) end
+	if #state.cues == 0 and #state.hudCues == 0 then return end
+	state.value = sourcePlayerAlphaValue(state.cues, math.max(0, ms))
+	if state.stagger then
+		for lane=0,3 do state.stagger[lane]=sourcePlayerAlphaValue(state.cues, ms, false, lane) end
+	end
+	state.hudValue = sourcePlayerAlphaValue(state.hudCues, ms, true)
+	local globals = ctx.refs.globals
+	state.frame += 1
+	table.clear(state.banks)
+	for _, strum in pairs(globals.Strums or {}) do
+		if type(strum) == "table" and type(strum.strumLine) == "table" then
+			state.banks[strum.strumLine] = true
+		end
+	end
+	for _, collection in ipairs({globals.Strums or {}, globals.Notes or {}}) do
+		for _, sprite in pairs(collection) do
+			if type(sprite) ~= "table" or not state.banks[sprite.strumLine] then continue end
+			local offsets = sprite.offsets
+			if type(offsets) ~= "table" or type(offsets.set) ~= "function" or type(offsets.get) ~= "function" then
+				error("native sprite alpha offsets unavailable")
+			end
+			local entry = state.owned[offsets]
+			if not entry then
+				-- Shared notes inherit raw receptor alpha. Render each sprite's combined factor once.
+				entry = {factor = function(base: number): number
+					if not state.enabled or not ctx.alive or activeCtx ~= ctx then return base end
+					local side = if sprite.strumLine == globals.currentStrumline then state.value else 1
+					if state.stagger and sprite.strumLine == globals.currentStrumline then
+						local lane = (sprite.strum and sprite.strum.lane) or sprite.lane or sprite.noteData
+						side = state.stagger[lane] or state.stagger[0]
+					end
+					return base * state.hudValue * side
+				end}
+				state.owned[offsets] = entry
+			end
+			entry.frame = state.frame
+			if offsets.get("alpha", state.key) == nil then offsets.set("alpha", state.key, entry.factor) end
+		end
+	end
+	LaneEffects.releaseAlpha(state, state.frame)
+end
+
+local function restoreSourcePlayerAlpha(ctx: any)
+	local state = ctx.sourcePlayerAlpha
+	if state == nil then return end
+	state.enabled = false
+	if state.zoom then RenderedZoom.release(state.zoom, true) end
+	if state.lanes then LaneEffects.clear(state.lanes) end
+	if state.pack ~= nil then
+		state.pack:remove(state.callbacks)
+		state.pack = nil
+	end
+	LaneEffects.releaseAlpha(state)
+	ctx.sourcePlayerAlpha = nil
+end
+
+local function prepareSourcePlayerAlpha(ctx: any): (boolean, string?)
+	if ctx.sourcePlayerAlpha ~= nil then return true, nil end
+	local cues, hudCues = {}, {}
+	local stagger = false
+	for _, item in ipairs(ctx.timeline or {}) do
+		local hud = item.name == "PFN HUD Alpha"
+		if not hud and item.name ~= "PFN Player Alpha" then continue end
+		local params = item.params
+		local invalid = if hud then "invalid source HUD-alpha cue" else "invalid source player-alpha cue"
+		if type(params) ~= "table" then return false, invalid end
+		if hud then
+			if #params ~= 4 or type(params[1]) ~= "number" or type(params[2]) ~= "number"
+				or params[3] ~= "quadIn" or params[4] ~= "ef8b754186042adc26e4134d4dc8737af60cc1623ac57a196f7188c7d5e3b05b" then
+				return false, invalid
+			end
+		elseif params[3] == "linearStagger" and params[4] == "9f80029dedca903b5ef97522572ba5aa5b3cd48f00fb6cb7383e9ee308cf0485"
+			and (params[1] == 0 or params[1] == 1) and params[2] == params[1] then
+			stagger = true
+		elseif params[3] ~= "sineOut" or params[4] ~= "c503b98ebf3070cd5e8a52ea0cbdeda282a0862d1baf07d07540fe6483629e9f" then
+			return false, invalid
+		end
+		local alpha, seconds = tonumber(params[1]), tonumber(params[2])
+		if alpha == nil or not (alpha >= 0 and alpha <= 1)
+			or seconds == nil or not (seconds >= 0 and seconds * 1000 < math.huge)
+			or type(item.time) ~= "number" or not (item.time >= 0 and item.time < math.huge) then
+			return false, invalid
+		end
+		table.insert(if hud then hudCues else cues, {time = item.time, alpha = alpha, duration = seconds * 1000})
+	end
+	if #cues == 0 and #hudCues == 0 and not ctx.lanePlan then
+		if ctx.renderedZoom ~= nil then return false, "zoom track requires an existing update path" end
+		return true, nil
+	end
+	local globals = ctx.refs.globals
+	if type(globals.currentStrumline) ~= "table" or type(globals.Strums) ~= "table" or type(globals.Notes) ~= "table" then
+		return false, "native player strumline/sprites unavailable"
+	end
+	local pack = nil
+	for _, candidate in ipairs(upvalueValues(globals.goodHit)) do
+		if type(candidate) == "table" and type(rawget(candidate, "_calls")) == "table"
+			and type(rawget(candidate, "_registeredFuncs")) == "table"
+			and type(candidate.add) == "function" and type(candidate.remove) == "function" then
+			if pack ~= nil and pack ~= candidate then return false, "ambiguous native update pack" end
+			pack = candidate
+		end
+	end
+	if pack == nil then return false, "native update pack unavailable" end
+	local state: any = {enabled = true, cues = cues, value = 1, hudCues = hudCues, hudValue = 1,
+		owned = {}, banks = {}, frame = 0, key = "PFNPlayerAlpha:" .. tostring(ctx)}
+	if stagger then state.stagger = {} end
+	state.zoom = RenderedZoom.prepare(ctx)
+	if ctx.lanePlan then state.lanes = LaneEffects.create(ctx) end
+	ctx.sourcePlayerAlpha = state
+	state.callbacks = {onUpdate = function()
+		if state.enabled and ctx.alive and activeCtx == ctx then syncSourcePlayerAlpha(ctx) end
+	end}
+	state.pack = pack
+	local ok, err = pcall(function()
+		pack:add(state.callbacks)
+		syncSourcePlayerAlpha(ctx)
+	end)
+	if not ok then
+		restoreSourcePlayerAlpha(ctx)
+		return false, tostring(err)
+	end
+	return true, nil
+end
+
 local function dispatchTimelineItem(ctx: any, item: any)
 	local counts = ctx.counts
 	if item.kind == "oppHit" then
-		if ctx.gameplay.drain ~= nil then return end
-		if ctx.opponentSans then
-			counts.oppHitSkippedSans += 1
-			return
-		end
-		local globalsRef = ctx.refs.globals
-		local statsFn = rawget(globalsRef, "getHealthStats")
-		local okStats, stats = false, nil
-		if type(statsFn) == "function" then
-			okStats, stats = pcall(statsFn)
-		end
-		local health = type(stats) == "table" and rawget(stats, "currentHealth") or nil
-		if type(health) ~= "number" or health <= HEALTH_FLOOR then
-			counts.oppHitSkippedFloor += 1
-			return
-		end
-		local setHealthFn = rawget(globalsRef, "setHealth")
-		if type(setHealthFn) == "function" then
-			local ok = pcall(setHealthFn, health - HEALTH_DRAIN)
-			if ok then
-				counts.oppHitApplied += 1
-			else
-				counts.oppHitFailed += 1
-			end
-		else
-			local removeFn = rawget(globalsRef, "removeHealth")
-			if type(removeFn) == "function" then
-				local ok = pcall(removeFn, HEALTH_DRAIN)
-				if ok then
-					counts.oppHitApplied += 1
-				else
-					counts.oppHitFailed += 1
-				end
-			else
-				counts.oppHitFailed += 1
-			end
-		end
 		return
 	end
 
 	local name = item.name
 	local params = item.params
+	if name == "PFN Player Alpha" or name == "PFN HUD Alpha" then
+		local ok, err = prepareSourcePlayerAlpha(ctx)
+		if ok then
+			counts.eventsFired += 1
+		else
+			counts.eventsFailed += 1
+			if name == "PFN HUD Alpha" then ctx.rep.hudAlphaError = err else ctx.rep.playerAlphaError = err end
+		end
+		return
+	end
 	if name == "Alt Idle Animation" then
 		if setImportedIdle(ctx, params[1], params[2]) then
 			counts.eventsFired += 1
@@ -5627,6 +6652,7 @@ end
 local function schedulerLoop(ctx: any)
 	local idx = 1
 	local timeline = ctx.timeline
+	local heartbeat = game:GetService("RunService").Heartbeat
 	while ctx.alive and activeCtx == ctx and (ctx.phase == "playing" or ctx.phase == "finishing") do
 		local now = nowMs(ctx)
 		if now >= 0 then
@@ -5652,7 +6678,7 @@ local function schedulerLoop(ctx: any)
 				end
 			end
 		end
-		task.wait(0.05)
+		heartbeat:Wait()
 	end
 end
 
@@ -5671,6 +6697,9 @@ local function restoreTempSettings(ctx: any): boolean
 	end
 	rawset(dataTable, "FakeOpponentInput", saved.FakeOpponentInput)
 	rawset(dataTable, "DisableOpponentStrums", saved.DisableOpponentStrums)
+	if ctx.forcedMiddlescroll and rawget(dataTable, "Middlescroll") == true then
+		rawset(dataTable, "Middlescroll", saved.Middlescroll)
+	end
 	rawset(dataTable, "MedalAutoclip", saved.MedalAutoclip)
 	rawset(dataTable, "AutomaticBotplay", saved.AutomaticBotplay)
 	rawset(dataTable, "SVChanges", saved.SVChanges)
@@ -5723,6 +6752,12 @@ local function doTeardown(ctx: any): any
 	end)
 	step("gameplay-health", function()
 		restoreGameplayHealth(ctx)
+	end)
+	step("note-visuals", function()
+		if ctx.noteVisuals then NoteVisuals.clear(ctx) end
+	end)
+	step("source-player-alpha", function()
+		restoreSourcePlayerAlpha(ctx)
 	end)
 	step("solo-board", function()
 		restoreSoloBoard(ctx)
@@ -5825,16 +6860,13 @@ local function doTeardown(ctx: any): any
 		end
 	end)
 	step("registry-audio", function()
-		local installed = ctx.modRecord
-		if type(installed) ~= "table" and type(M._installedMods) == "table" then
-			installed = M._installedMods[ctx.modName]
-		end
-		if type(installed) == "table" and type(installed.entry) == "table" then
-			local songs = rawget(installed.entry, "Songs")
-			local entry = type(songs) == "table" and rawget(songs, ctx.registryKey) or nil
-			if type(entry) == "table" then
+		if ctx.audioOverridden then
+			local entry = ctx.audioOverrideEntry
+			if type(entry) == "table" and rawget(entry, "Audio") == ctx.appliedAudio then
 				rawset(entry, "Audio", ctx.prevAudio)
 			end
+			ctx.audioOverridden = false
+			ctx.audioOverrideEntry, ctx.appliedAudio = nil, nil
 		end
 		if ctx.countdownOverrideEntry ~= nil then
 			rawset(ctx.countdownOverrideEntry, "Countdown", ctx.prevRegistryCountdown)
@@ -5884,8 +6916,13 @@ local function doTeardown(ctx: any): any
 			end)
 		end
 	end)
-	-- Guard comes off last: it stays active for the whole teardown above.
+	-- A failed cleanup keeps the guard owned until a successful retry.
 	step("namecall-guard", function()
+		for name, status in pairs(report) do
+			if name ~= "namecall-guard" and type(status) == "string" and string.sub(status, 1, 5) == "FAIL:" then
+				error("cleanup incomplete; retaining namecall guard")
+			end
+		end
 		if guard.installed and not restoreGuard() then
 			error("namecall guard restore failed")
 		end
@@ -5912,6 +6949,12 @@ function M.stop()
 		return rep
 	end
 	local ctx = activeCtx
+	if ctx.stopInProgress then
+		rep.stage = "busy"
+		rep.err = "Cleanup is already running for this song"
+		M.lastReport = rep
+		return rep
+	end
 	if ctx.phase == "preparing" or ctx.phase == "finishing" then
 		rep.stage = "busy"
 		rep.err = "Wait for startup/finish to return, then retry stop()"
@@ -5919,7 +6962,15 @@ function M.stop()
 		return rep
 	end
 	ctx.phase = "cleaning"
-	local cleanup = doTeardown(ctx)
+	ctx.stopInProgress = true
+	local okCleanup, cleanup = pcall(doTeardown, ctx)
+	ctx.stopInProgress = false
+	if not okCleanup then
+		rep.stage = "cleanup-incomplete"
+		rep.err = tostring(cleanup)
+		M.lastReport = rep
+		return rep
+	end
 	rep.cleanup = cleanup
 	rep.ok = cleanup.ok == true
 	rep.counts = ctx.counts
@@ -5927,7 +6978,7 @@ function M.stop()
 	rep.avatars = ctx.rep.avatars
 	rep.stageScene = ctx.rep.stageScene
 	rep.pilot = ctx.rep.pilot
-	if rep.ok then
+	if rep.ok and activeCtx == ctx then
 		-- Safety net: if clearUp left the local character falling far below
 		-- the stage (its lobby floor was parked during the song), put them
 		-- back at a lobby spawn with zero velocity.
@@ -5967,9 +7018,11 @@ function M.stop()
 				rep.reopenErr = errReopen
 			end
 		end
-	else
+	elseif not rep.ok then
 		rep.stage = "cleanup-incomplete"
 		rep.err = "one or more cleanup steps failed; stop() may be retried"
+	else
+		rep.stage = "stopped"
 	end
 	M.lastReport = rep
 	return rep
@@ -6003,6 +7056,8 @@ local function watcherLoop(ctx: any)
 			ctx.endedNaturally = false
 			ctx.phase = "ended"
 			ctx.alive = false
+			if ctx.noteVisuals then NoteVisuals.finish(ctx) end
+			LaneEffects.finish(ctx)
 			hideStageCues(ctx)
 			M.lastReport = ctx.rep
 			task.defer(function()
@@ -6032,6 +7087,8 @@ local function watcherLoop(ctx: any)
 			ctx.endedNaturally = ok
 			ctx.phase = "ended"
 			ctx.alive = false
+			if ctx.noteVisuals then NoteVisuals.finish(ctx) end
+			LaneEffects.finish(ctx)
 			hideStageCues(ctx)
 			-- Keep both network guards active while the results screen is open.
 			-- The user calls stop() after dismissing or reviewing local results;
@@ -6276,6 +7333,45 @@ local function findSoloStageContext(refs: any): (any, string?, any)
 	best.selectorSolo = serverSolo
 	best.desiredSide = desiredSide
 	return best, nil, info
+end
+
+local function loadImportedSongWithTempo(ctx: any, ...: any): ...any
+	local conductor = ctx.refs.modules.Conductor
+	local original = conductor.mapBPMChanges
+	assert(type(original) == "function", "Conductor.mapBPMChanges unavailable")
+	local ownerThread = coroutine.running()
+	local wrapper: any
+	wrapper = function(chart: any, ...: any): ...any
+		local initialStep = conductor.StepCrochet
+		local results = table.pack(original(chart, ...))
+		if ctx.alive and coroutine.running() == ownerThread and conductor.mapBPMChanges == wrapper
+			and type(chart.bpmChanges) == "table" then
+			local rows = conductor.BPMChangeMap
+			local previousTime, cumulativeStep, stepLength = 0, 0, initialStep
+			local anchors = {}
+			for index, row in ipairs(rows) do
+				assert(type(stepLength) == "number" and stepLength > 0 and stepLength < math.huge,
+					"Invalid native tempo step length")
+				assert(type(row.songTime) == "number" and row.songTime >= previousTime and row.songTime < math.huge,
+					"Native tempo rows are not ordered finite song times")
+				cumulativeStep += (row.songTime - previousTime) / stepLength
+				anchors[index] = cumulativeStep
+				previousTime, stepLength = row.songTime, row.stepCrochet
+			end
+			local changed = 0
+			for index, row in ipairs(rows) do
+				if math.abs(row.stepTime - anchors[index]) > 0.0000001 then changed += 1 end
+				row.stepTime = anchors[index]
+			end
+			ctx.tempoMapCorrections = (ctx.tempoMapCorrections or 0) + changed
+		end
+		return table.unpack(results, 1, results.n)
+	end
+	conductor.mapBPMChanges = wrapper
+	local results = table.pack(pcall(ctx.refs.loadSong, ...))
+	if conductor.mapBPMChanges == wrapper then conductor.mapBPMChanges = original end
+	if not results[1] then error(results[2], 0) end
+	return table.unpack(results, 2, results.n)
 end
 
 local function buildChartSource(chartJson: string): string
@@ -6772,26 +7868,29 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		return rep
 	end
 	local diffKey = canonicalDiffName(refs, diffEntry)
+	local difficultyTitle, difficultyArtist = difficultyDisplay(song, diffEntry)
 	local rate = 1
 	if type(rateArg) == "number" and rateArg >= 0.5 and rateArg <= 2 then
 		rate = rateArg
 	end
 	rep.songId = songKey
 	rep.modTitle = displayName(rawget(manifest, "title"), modName)
-	rep.songName = displayName(rawget(song, "title"), songKey)
+	rep.songName = displayName(difficultyTitle, songKey)
+	if diffEntry.stats and diffEntry.stats.recordingCoversNotes == false then
+		rep.recordingMs = diffEntry.stats.recordingMs
+		rep.headsBeyondRecording = diffEntry.stats.headsBeyondRecording
+	end
 	rep.difficulty = diffKey
 	rep.rate = rate
 	local stageInfo = resolveStageForPlay(modRecord, manifest, song, diffEntry)
-	local pilotInfo = resolvePilotForPlay(manifest, song, diffEntry, basePath)
+	local preRollInfo = resolvePreRollCutscene(stageInfo, basePath)
+	local pilotInfo = if preRollInfo and preRollInfo.valid then nil
+		else resolvePilotForPlay(manifest, song, diffEntry, basePath)
 	if pilotInfo ~= nil then
 		rep.pilot = pilotInfo.report
 	end
-	local preRollInfo: any = nil
-	if pilotInfo == nil or pilotInfo.valid ~= true then
-		preRollInfo = resolvePreRollCutscene(stageInfo, basePath)
-		if preRollInfo ~= nil then
-			rep.preRoll = preRollInfo.report
-		end
+	if preRollInfo ~= nil then
+		rep.preRoll = preRollInfo.report
 	end
 	local introInfo: any = nil
 	if pilotInfo ~= nil and pilotInfo.valid == true then
@@ -6886,7 +7985,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	local botSide = soloStage.side == "L" and "R" or "L"
 	local opponentIcon = opponentIconMeta(basePath, song, diffEntry, botSide)
 	rep.opponentIcon = opponentIcon ~= nil
-	local countdownKind, countdownChoice = resolveCountdownChoice(song, manifest)
+	local countdownKind, countdownChoice = resolveCountdownChoice(song, manifest, diffEntry)
 	rep.countdown = {
 		kind = countdownKind,
 		source = if countdownKind == "custom"
@@ -6903,7 +8002,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		modRecord = modRecord,
 		countdownKind = countdownKind,
 		countdownChoice = countdownChoice,
-		songArtist = rawget(song, "artist"),
+		songArtist = difficultyArtist,
 		presentation = rawget(song, "presentation"),
 		spriteOnly = type(rawget(song, "presentation")) == "table"
 			and rawget(rawget(song, "presentation"), "mode") == "sprite-black",
@@ -6988,10 +8087,13 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	activeCtx = ctx
 	M.playing = true
 	StageScenery.prepare(ctx, decoded)
+	ctx.renderedZoom, ctx.zoomChartHash = decoded.renderedZoom, diffEntry.sourceSha256
+	ctx.lanePlan = LaneEffects.plan(ctx, diffEntry, decoded)
 	ctx.rep.gameplay = {collected = 0}
 	for _, section in ipairs(ctx.sections) do
 		for _, note in ipairs(section.sectionNotes or {}) do
-			if note[4] == "CustardNote" and tonumber(note[2]) ~= nil then
+			if note[4] == "CustardNote" and type(note[2]) == "number" and note[3] == 0
+				and (note[2] < 4) == section.mustHitSection then
 				ctx.custardNotes[tostring(note[1]) .. ":" .. tostring(note[2] % 4)] = true
 			end
 		end
@@ -7000,10 +8102,18 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	local function abort(stage: string, err: any): any
 		rep.stage = stage
 		rep.err = tostring(err)
+		ctx.stopInProgress = true
 		ctx.phase = "cleaning"
-		local teardown = doTeardown(ctx)
+		local okTeardown, teardown = pcall(doTeardown, ctx)
+		ctx.stopInProgress = false
+		if not okTeardown then
+			rep.stage = "cleanup-incomplete"
+			rep.cleanupError = tostring(teardown)
+			M.lastReport = rep
+			return rep
+		end
 		rep.teardown = teardown
-		if teardown.ok then
+		if teardown.ok and activeCtx == ctx then
 			activeCtx = nil
 			M.playing = false
 			if not suppressSelectorReopen and type(reopenSoloSelector) == "function" then
@@ -7013,7 +8123,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 					rep.reopenErr = errReopen
 				end
 			end
-		else
+		elseif not teardown.ok then
 			rep.stage = "cleanup-incomplete"
 		end
 		M.lastReport = rep
@@ -7048,6 +8158,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		ctx.savedSettings = {
 			FakeOpponentInput = rawget(dataTable, "FakeOpponentInput"),
 			DisableOpponentStrums = rawget(dataTable, "DisableOpponentStrums"),
+			Middlescroll = rawget(dataTable, "Middlescroll"),
 			MedalAutoclip = rawget(dataTable, "MedalAutoclip"),
 			AutomaticBotplay = rawget(dataTable, "AutomaticBotplay"),
 			SVChanges = rawget(dataTable, "SVChanges"),
@@ -7057,8 +8168,12 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		}
 		ctx.settingsApplied = true
 		rawset(dataTable, "FakeOpponentInput", true)
-		-- Show the bot side like native solo: opponent receptors/notes visible.
+		-- Keep opponent notes available for callbacks even when the renderer hides them.
 		rawset(dataTable, "DisableOpponentStrums", false)
+		if ctx.gameplay.centered == true and ctx.savedSettings.Middlescroll ~= true then
+			ctx.forcedMiddlescroll = true
+			rawset(dataTable, "Middlescroll", true)
+		end
 		rawset(dataTable, "MedalAutoclip", false)
 		rawset(dataTable, "AutomaticBotplay", false)
 		rawset(dataTable, "SVChanges", true)
@@ -7185,6 +8300,8 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 			return abort("registry-entry-missing", ctx.registryKey)
 		end
 		ctx.prevAudio = rawget(entry, "Audio")
+		ctx.audioOverrideEntry, ctx.appliedAudio = entry, audioInfo
+		ctx.audioOverridden = true
 		rawset(entry, "Audio", audioInfo)
 	end
 
@@ -7210,6 +8327,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 		rep.countdown.kind = "native-fallback"
 		rep.countdown.error = errCountdown
 	end
+	NoteVisuals.prepare(ctx, diffEntry, decodedSong.speed)
 	preloadPlayIcons(ctx, song, diffEntry)
 
 	rep.stage = "loading"
@@ -7280,7 +8398,7 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 			end
 		end)
 		local okLoad, errLoad = atGameIdentity(function()
-			return refs.loadSong(
+			return loadImportedSongWithTempo(ctx,
 				pkg,
 				soloStage.side,
 				rate,
@@ -7310,6 +8428,20 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 				"loadSong returned without an error but inSong=false; Afternight took its internal abruptGameEnd path"
 			)
 		end
+	end
+
+	if activeCtx ~= ctx then
+		rep.stage = "startup-superseded"
+		rep.err = "The preparing song no longer owns the active context"
+		return rep
+	end
+	if not ctx.alive then
+		return abort("startup-cancelled", "Song preparation was cancelled before alpha setup")
+	end
+	local alphaCallOk, alphaReady, alphaError = pcall(prepareSourcePlayerAlpha, ctx)
+	rep.sourcePlayerAlphaPrepared = alphaCallOk and alphaReady == true
+	if not rep.sourcePlayerAlphaPrepared then
+		return abort("source-player-alpha-unavailable", if alphaCallOk then alphaError else alphaReady)
 	end
 
 	-- Start avatar/rig preparation before any pre-roll so opponent avatar lookups
@@ -7403,9 +8535,29 @@ startLocalPlay = function(modNameArg: any, songQuery: any, diffQuery: any, rateA
 	if ctx.soloPresentedBeforeStart then
 		rep.avatarPreload = waitForSoloAvatars(ctx, 8)
 	end
+	if activeCtx ~= ctx then
+		rep.stage = "startup-superseded"
+		rep.err = "The preparing song no longer owns the active context"
+		return rep
+	end
+	if not ctx.alive then
+		return abort("startup-cancelled", "Song preparation was cancelled before callback attachment")
+	end
 	local callbacksOk, callbacksResult = pcall(attachGameplayCallbacks, ctx)
 	rep.gameplay.callbacksAttached = callbacksOk and callbacksResult == true
 	if not callbacksOk then rep.gameplay.callbackError = tostring(callbacksResult) end
+	if activeCtx ~= ctx then
+		rep.stage = "startup-superseded"
+		rep.err = "The preparing song no longer owns the active context"
+		return rep
+	end
+	if not ctx.alive then
+		return abort("startup-cancelled", "Song preparation was cancelled before Start")
+	end
+	if not callbacksOk or (ctx.healthCallbacksRequired and not rep.gameplay.callbacksAttached) then
+		return abort("gameplay-callbacks-unavailable", rep.gameplay.callbackError
+			or "Imported health mechanics require native callbacks; callback pack was not found")
+	end
 	local startFn = rawget(rawget(refs.networkFunctions, "remoteListen"), "Start")
 	if type(startFn) ~= "function" then
 		return abort("no-start-listener", "NetworkFunctions.remoteListen.Start missing")
@@ -7606,29 +8758,36 @@ function M.install(opts: any)
 							local stats = rawget(d, "stats")
 							local hasEvents = (type(stats) == "table" and (tonumber(rawget(stats, "events")) or 0) > 0)
 								or (type(rawget(d, "eventReport")) == "table" and #rawget(d, "eventReport") > 0)
-							local durationMs = type(stats) == "table" and tonumber(rawget(stats, "durationMs")) or nil
+							local durationMs = type(stats) == "table" and (tonumber(stats.recordingMs) or tonumber(stats.durationMs)) or nil
+							local rules = if type(d.gameplay) == "table" then d.gameplay else {}
 							diffState[key] = {
 								name = key,
 								BPM = tonumber(rawget(d, "bpm")) or tonumber(rawget(song, "bpm")),
 								Keycount = 4,
 								Rating = { L = "N/A", R = "N/A" },
 								HasEvents = hasEvents,
-								HasGimmicks = false,
-								HasModchart = false,
+								HasGimmicks = rules.gimmicks ~= nil or rules.custard ~= nil or rules.spaceHeal ~= nil,
+								HasModchart = rules.laneShake ~= nil or rules.laneWave ~= nil or rules.centered == true,
 								HasCopyright = false,
 								AudioLength = durationMs ~= nil and durationMs / 1000 or nil,
-								credits = tostring(rawget(manifest, "artist") or ""),
+								credits = tostring(d.artist or song.artist or manifest.artist or ""),
 							}
 						end
 					end
 				end
 				local displayName = tostring(rawget(song, "title") or songIdOf(song, i))
 				local firstDiff = type(diffs) == "table" and diffs[1] or nil
+				local credits = tostring(song.artist or manifest.artist or "")
+				if firstDiff and firstDiff.stats and firstDiff.stats.recordingCoversNotes == false then
+					-- Both preview and play look up the original title.
+					credits ..= "  /  Short recording"
+					for _, details in pairs(diffState) do details.credits ..= "  /  Short recording" end
+				end
 				table.insert(catSongs, {
 					name = displayName,
 					pfnId = songIdOf(song, i),
 					diffs = diffState,
-					credits = tostring(rawget(manifest, "artist") or ""),
+					credits = credits,
 					color = importColor,
 					prefix = "",
 					icon = loadSongIcon(basePath, song, firstDiff, categoryIcon),
@@ -7814,12 +8973,15 @@ function M.uninstall(opts: any)
 		end
 	end)
 	step("namecall-guard", function()
+		if activeCtx ~= nil then
+			return
+		end
 		if guard.installed and not restoreGuard() then
 			error("namecall guard could not be restored")
 		end
 	end)
 	step("global-slot", function()
-		if remainingCount > 0 then
+		if remainingCount > 0 or not allOk then
 			return
 		end
 		if executor[GLOBAL_KEY] == M then
@@ -8019,6 +9181,13 @@ do
 			ok = okPrev and type(resPrev) == "table" and rawget(resPrev, "ok") == true,
 			stage = type(resPrev) == "table" and tostring(rawget(resPrev, "stage")) or tostring(resPrev),
 		}
+		if not M._reexecCleanup.ok then
+			prev._lastReexecCleanup = M._reexecCleanup
+			pcall(function()
+				if executor[GLOBAL_KEY] == nil then executor[GLOBAL_KEY] = prev end
+			end)
+			return prev
+		end
 	end
 	pcall(function()
 		executor[GLOBAL_KEY] = M

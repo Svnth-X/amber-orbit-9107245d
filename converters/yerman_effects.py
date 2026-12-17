@@ -44,6 +44,11 @@ H_BOEBG = "8643cea00f6be3afe0a37dbffbce38906e386f1dda6ac9273719e83361f12813"
 H_KIDPLACEHOLDER = "440aeb184b53e12218dab2c79e8e16bd3a6e9e5442da9d9f6731d40cbe0f2251"
 H_OLIVVBG = "0f3a11274aee8ffa4b5edf01a685e8d4a3e496a11f41a08a1de239237c9f6b21"
 H_CHROMOKOPIA_SCRIPT = "e7322f18f576f29c6a64a542410f7dd9914aa39b1a2062320d5dff626fb22473"
+H_SONG_12AM = "e9eb8c982fdaffb5ed48c23bbacc8556f5d2ae7e63250d5ba450ac12e79149f5"
+CHART_12AM = "afb01488c574644b38f080231ab8f4240f2766205548987db3e5113da9f9bba5"
+CHART_BL3H = "b21042df9f2a01345a3dfcb7260413c28f5e7370758dcb6038dbb661d82a1d20"
+CHART_YUH = "7d322deb0381541b0973b70594c584e72db34dac10987a1a175bbbca07ef4acf"
+MIDNIGHT_BEATS_PER_ZOOM = 999999999999999999
 
 # filename -> (canonical filename, duration ms) for every video in videos/
 VIDEOS = {
@@ -80,13 +85,18 @@ def _r(value, digits=6):
     return round(float(value), digits)
 
 
-def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float, step_ms) -> tuple[set[int], list, list, list]:
+def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float, step_ms, *,
+                  split_hud: bool = False, rendered_zoom: list[dict] | None = None) -> tuple[set[int], list, list, list]:
+    """Pass a rendered_zoom sink only when the player owns current zoom independently of defaults."""
     hashes = hashes or set()
     stage_zoom = _num(zoom)
     if stage_zoom is None or stage_zoom <= 0:
         stage_zoom = 1.0
     song = song if isinstance(song, dict) else {}
     events = events if isinstance(events, list) else []
+    midnight = {H_STAGE_12AM, CHART_12AM} <= hashes and song.get("bpm") == 98 and stage_zoom == 0.3
+    bl3h = {H_JOSEE, CHART_BL3H} <= hashes and song.get("bpm") == 103 and stage_zoom == 0.5
+    yuh = {H_FUEGOBG, CHART_YUH} <= hashes and song.get("bpm") == 135 and stage_zoom == 0.6
 
     def sms(step):
         try:
@@ -194,8 +204,10 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
 
     def zoom_tween(to_abs, seconds, step, style="quad", direction="InOut", cam="camGame", to_ratio=None):
         ratio = to_ratio if to_ratio is not None else to_abs / stage_zoom
+        # These two constant-tempo recordings specify seconds, including fractional steps.
+        steps = seconds * song["bpm"] / 15 if midnight or bl3h else steps_for(seconds, step)
         return ["Codename Camera Zoom",
-                [True, _r(ratio), cam, steps_for(seconds, step), style, direction, "direct", False], ""]
+                [True, _r(ratio), cam, steps, style, direction, "direct", False], ""]
 
     def set_zoom(when, abs_zoom):
         if abs_zoom and abs_zoom > 0:
@@ -283,10 +295,18 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
             emit(sms(start_step), zoom_tween(value, 0.7, start_step, "quad", "Out"))
 
     if H_STAGE_12AM in hashes:
-        emit(0, ["Afternight Fade Underlay", 10, 0], ["Set Camera Zoom", _r(0.15 / stage_zoom), 0],
-             zoom_tween(stage_zoom + 0.1, 10, 0, "cube", "InOut"))
-        if end_ms > 10000:
-            emit(10000, zoom_tween(stage_zoom, 10, step_at(10000), "cube", "InOut"))
+        emit(0, ["Afternight Fade Underlay", 10, 0])
+        if midnight and H_SONG_12AM in hashes:
+            emit(0, ["Codename Camera Bop", [MIDNIGHT_BEATS_PER_ZOOM, 1], ""])
+        if midnight and rendered_zoom is not None:
+            rendered_zoom.append({"time": 0, "op": "intro", "sourceSha256": H_STAGE_12AM,
+                                  "start": _r(0.15 / stage_zoom), "target": _r((stage_zoom + 0.1) / stage_zoom),
+                                  "returnToDefault": True, "secondsPerLeg": 10, "ease": "cubeInOut"})
+        else:
+            emit(0, ["Set Camera Zoom", _r(0.15 / stage_zoom), 0],
+                 zoom_tween(stage_zoom + 0.1, 10, 0, "cube", "InOut"))
+            if end_ms > 10000:
+                emit(10000, zoom_tween(stage_zoom, 10, step_at(10000), "cube", "InOut"))
 
     if H_CHROMABG in hashes:
         at_step(1, ["Afternight Fade Underlay", 12, 0], zoom_tween(0.55, 15, 1))
@@ -325,7 +345,7 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
 
     if H_JOSEE in hashes and end_ms > 9300:
         emit(9300, ["Add Camera Zoom", _r(0.3 / stage_zoom), 0],
-             ["Afternight Flash", 0.5, "#FFFFFF"])
+             ["Afternight Flash Underlay" if bl3h else "Afternight Flash", 0.5, "#FFFFFF"])
 
     if H_IDIOBG in hashes:
         emit(0, ["Afternight HUD Fade", False, 0])
@@ -334,25 +354,26 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                  ["Add Camera Zoom", _r(0.2 / stage_zoom), 0])
 
     if H_CGBG_HX in hashes:
-        cue(0, VIDEOS["salesday.mp4"][1], "salesday.mp4", preRoll=True)
+        cue(0, VIDEOS["salesday.mp4"][1], "salesday.mp4", preRoll=True, postRoll=1000)
     if H_SPEEDZ_HX in hashes:
-        cue(0, VIDEOS["hopeintro.mp4"][1], "hopeintro.mp4", preRoll=True)
+        cue(0, VIDEOS["hopeintro.mp4"][1], "hopeintro.mp4", preRoll=True, postRoll=1000)
     if H_CRYP_HX in hashes:
-        cue(0, VIDEOS["crypwalkcutscene.mp4"][1], "crypwalkcutscene.mp4")
+        cue(0, VIDEOS["crypwalkcutscene.mp4"][1], "crypwalkcutscene.mp4", muted=True)
     if H_IDIOBG in hashes:
-        cue(0, 9213, "morado_cutscene.mp4")  # source plays it at 0.9x rate
+        cue(0, 9213, "morado_cutscene.mp4", rate=0.9)
     if H_JOSEE in hashes:
-        cue(0, VIDEOS["Yeahjoseecutscene1.mp4".lower()][1], "Yeahjoseecutscene1.mp4")
+        cue(0, VIDEOS["Yeahjoseecutscene1.mp4".lower()][1], "Yeahjoseecutscene1.mp4", muted=True)
     if H_FUEGOBG in hashes:
         cue(0, VIDEOS["YUHSTORYBOARD.mp4".lower()][1], "YUHSTORYBOARD.mp4", muted=True)
     if H_NOVABG in hashes:
         when = sms(450)
         if when is not None and 450 <= total_steps:
-            cue(when, VIDEOS["testyeah_scene_1_2.mp4"][1], "testyeah_Scene_1_2.mp4")
+            cue(when, VIDEOS["testyeah_scene_1_2.mp4"][1], "testyeah_Scene_1_2.mp4", muted=True)
     if H_CHROMOKOPIA_SCRIPT in hashes:
         when = sms(128)
         if when is not None and 128 <= total_steps:
-            cue(when, VIDEOS["chromokopia.mp4"][1], "chromokopia.mp4")
+            cue(when, VIDEOS["chromokopia.mp4"][1], "chromokopia.mp4",
+                muted=True, opacity=0.4, fadeIn=5000, composition="background")
 
     boom_changes = []
     if H_CAM_BOOM in hashes:
@@ -387,6 +408,7 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 beat += 1
 
     hud_zoom = 1.0  # camHUD.zoom track for fuegobg testZoom
+    active_test = None
     for index, event in enumerate(events):
         if not isinstance(event, dict):
             continue
@@ -401,14 +423,17 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
         if name == "Cam Boom Speed":
             continue  # handled above (valid settings consumed there)
 
-        elif name == "HUD bye bye" and H_HUD_BYE in hashes:
+        elif event.get("name") == "HUD bye bye" and H_HUD_BYE in hashes:
             alpha, duration = _num(a), _num(b)
-            if alpha is not None and 0 <= alpha <= 1 and duration is not None and duration >= 0:
+            if alpha is not None and 0 <= alpha <= 1 and duration is not None and 0 <= duration * 1000 < math.inf:
+                if split_hud:
+                    # Game Alpha writes absolute receptor alpha and loses native dimming on restore.
+                    emit(when, ["PFN HUD Alpha", _r(alpha), _r(duration), "quadIn", H_HUD_BYE])
                 if alpha in (0, 1):
                     emit(when, ["Afternight HUD Fade", alpha == 1, _r(duration)])
                 else:
-                    # Native easing approximates the source quadIn; not exact.
-                    emit(when, ["Afternight Game Alpha", _r(alpha), _r(duration)])
+                    target = "Afternight HUD Alpha" if split_hud else "Afternight Game Alpha"
+                    emit(when, [target, _r(alpha), _r(duration)])
                 consumed.add(index)
 
         elif event.get("name") == "CamZoom Change" and H_CAMZOOM_CHANGE in hashes:
@@ -470,6 +495,12 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
             emit(when, ["Play Animation", "bluetooth", "dad"], ["Play Animation", "talk", "gf"])
             consumed.add(index)
 
+        elif (midnight and H_SONG_12AM in hashes and name == "Set Property"
+              and a == "camZooming" and b in ("true", "false")):
+            # Toggling camZooming does not undo the song's creation-time beatsPerZoom.
+            emit(when, ["Codename Camera Bop", [MIDNIGHT_BEATS_PER_ZOOM, int(b == "true")], ""])
+            consumed.add(index)
+
         elif name == "Set Property" and H_SONG_PAINT in hashes:
             value = _num(b)
             if a == "black_.alpha" and value is not None and 0 <= value <= 1:
@@ -499,7 +530,8 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 emit(when, ["Afternight Fade Underlay", 0.75, 0])
                 consumed.add(index)
             elif a == "fadeHUD" and H_FUEGOBG in hashes:
-                emit(when, ["Afternight Game Fade", True, _r(beat_ms(when) * 2 / 1000)])
+                emit(0, ["PFN Player Alpha", 0, 0, "sineOut", H_FUEGOBG])
+                emit(when, ["PFN Player Alpha", 1, _r(beat_ms(when) * 2 / 1000), "sineOut", H_FUEGOBG])
                 consumed.add(index)
             elif a == "zoomIn" and H_FUEGOBG in hashes:
                 beat = beat_ms(when)
@@ -510,6 +542,18 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                               "circ", "InOut", "direct", False, _r(0.625 / stage_zoom)], ""])
                 current_zoom = 0.625
                 consumed.add(index)
+            elif yuh and rendered_zoom is not None and a in ("testZoom", "killTest"):
+                cue = {"time": _r(when, 3), "op": a, "sourceSha256": H_FUEGOBG}
+                # A cancelled cubeOut keeps its original slope until the interruption.
+                if active_test and cue["time"] < active_test["time"] + active_test["seconds"] * 1000:
+                    active_test["cancelAt"] = cue["time"]
+                active_test = None
+                if a == "testZoom":
+                    cue.update(target=_r(0.6525 / stage_zoom), hudDelta=_r(0.6525 / 50),
+                               seconds=15 / song["bpm"], ease="cubeOut", suspendBop=True)
+                    active_test = cue
+                rendered_zoom.append(cue)
+                consumed.add(index)
             elif a == "testZoom" and H_FUEGOBG in hashes:
                 hud_zoom += 0.6525 / 50
                 emit(when,
@@ -517,7 +561,7 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                      ["Codename Camera Zoom", [True, _r(hud_zoom), "camHUD", 1, "cube", "Out", "direct", False], ""])
                 consumed.add(index)
             elif a == "killTest" and H_FUEGOBG in hashes:
-                consumed.add(index)  # cancels pending zoom tweens; nothing follows it in-chart
+                consumed.add(index)  # The native-only route has no rendered tween handle.
             elif a == "weener" and H_SONG_HOPE in hashes:
                 emit(when, ["Afternight Fade Underlay", 0.01, 1], ["Afternight HUD Fade", False, 0])
                 consumed.add(index)

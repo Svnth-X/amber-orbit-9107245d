@@ -412,9 +412,25 @@ def flatten(scene, paths):
     return image.convert("RGB")
 
 
-def export_map(name, scene, paths, build, install):
-    folder=build/"StageMaps"
-    folder.mkdir(exist_ok=True)
+def check_map_destination(folder, name=None):
+    folder = Path(folder)
+    if name is None:
+        existing = sorted(path for pattern in ("*.rbxmx", "*.png", "index.json", "export-report.json")
+                          for path in folder.glob(pattern))
+    else:
+        existing = [path for path in (folder / f"{name}.rbxmx", folder / f"{name}.png") if path.exists()]
+    if existing:
+        raise FileExistsError(
+            f"Legacy map generation would replace retained assets in {folder}: {existing[0].name}. "
+            "Choose an empty --map-output directory for a legacy preview, or export the authored "
+            "saved place with tools/export_studio_maps.py into a separate directory."
+        )
+
+
+def export_map(name, scene, paths, build, install, *, output=None):
+    folder = Path(output) if output is not None else build / "StageMaps"
+    check_map_destination(folder, name)
+    folder.mkdir(parents=True, exist_ok=True)
     if name in BUILDERS:
         room=BUILDERS[name]()
     else:

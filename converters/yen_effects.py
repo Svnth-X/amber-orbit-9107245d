@@ -263,10 +263,12 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 sub = b.lower()
                 if sub == "amakunai":
                     add(time, ["Afternight Subtitles", "It's not that easy.", ""])
+                    fire_cue = {"playbackOrigin": round(time, 3)}
                 elif sub == "amakunaicancel":
                     add(time, ["Afternight Fade Underlay", 0, 0],
                         ["Afternight Flash Underlay", 10, "#000000"],
-                        ["Afternight HUD Fade", True, 5])
+                        ["Afternight HUD Fade", True, 5],
+                        ["Afternight Subtitles", "", ""])
                 elif sub == "trans":
                     if has(H_MENS_STAGE):
                         add(time, ["Afternight Flash Underlay", 2, "#FF0000"],
@@ -278,24 +280,39 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                 elif sub == "katenaittecancel":
                     add(time, ["Afternight Subtitles", "", ""])
                 elif sub == "yen":
-                    fire_cue = {"time": round(time, 3), "end": round(end_ms, 3),
-                                "kind": "video", "path": "videos/fire.mp4"}
-                    cues.append(fire_cue)
+                    if fire_cue is not None:
+                        fire_cue.update({"time": round(time, 3), "end": round(end_ms, 3),
+                                         "kind": "video", "path": "videos/fire.mp4",
+                                         "loop": True, "opacity": 0.5, "fadeIn": 10000,
+                                         "composition": "background"})
+                        cues.append(fire_cue)
                 elif sub == "oo":
+                    if fire_cue is not None and "time" in fire_cue and time > fire_cue["time"]:
+                        fire_cue["end"] = round(time, 3)
                     add(time, ["Afternight Fade Underlay", 0, 1],
-                        ["Afternight HUD Fade", False, 0])
+                        ["Afternight HUD Fade", False, 0],
+                        ["PFN Player Alpha", 0, 0, "linearStagger", H_MENS_HX])
                 elif sub == "tenannte":
                     add(time, ["Afternight Subtitles", "No one's coming to help you.", ""])
                 elif sub == "start mens video":
-                    mens_cue = {"time": round(time, 3), "end": round(end_ms, 3),
-                                "kind": "video", "path": "videos/mens.mp4"}
+                    add(time, ["Afternight Subtitles", "", ""])
+                    mens_cue = {"time": round(time, 3), "end": round(time + 22649.984, 3),
+                                 "kind": "video", "path": "videos/mens.mp4"}
                     cues.append(mens_cue)
                 elif sub == "notedetekita":
-                    add(time, ["Afternight HUD Fade", True, 1])
-                    if mens_cue is not None and time > mens_cue["time"]:
-                        mens_cue["end"] = round(time, 3)
+                    add(time, ["Afternight HUD Fade", True, 1],
+                        ["PFN Player Alpha", 1, 1, "linearStagger", H_MENS_HX])
                 elif sub == "falling":
-                    add(time, ["Afternight Flash Underlay", 1, "#FFFFFF"])
+                    # The source restores camGame.alpha before the flash and the fast fire loop.
+                    add(time, ["Afternight Fade Underlay", 0, 0], ["Afternight Flash Underlay", 1, "#FFFFFF"])
+                    if fire_cue is not None:
+                        origin = fire_cue["playbackOrigin"]
+                        fire_cue = {"time": round(time, 3), "end": round(end_ms, 3),
+                                    "kind": "video", "path": "videos/fire.mp4",
+                                    "playbackOrigin": time - (time - origin) / 5,
+                                    "rate": 5, "loop": True, "opacity": 0.25,
+                                    "composition": "background"}
+                        cues.append(fire_cue)
                 elif sub == "cache":
                     add(time, ["Afternight Fade Underlay", 0.5, 1])
                 elif sub == "uo":
@@ -304,9 +321,10 @@ def compile_track(song: dict, events: list[dict], hashes: set[str], zoom: float,
                     add(time, ["Afternight Fade Underlay", 0, 0],
                         ["Afternight Flash Underlay", 2, "#FFFFFF"])
                 elif sub == "emo":
-                    if fire_cue is not None and time > fire_cue["time"]:
-                        fire_cue["end"] = round(time, 3)
-                    continue  # only time/score + opponent-note fades: no safe native form
+                    if fire_cue is not None and "time" in fire_cue and time > fire_cue["time"]:
+                        fire_cue["end"] = round(time + 5000, 3)
+                        fire_cue["fadeOut"] = 5000
+                    continue  # Other HUD/actor changes remain unported.
                 elif sub == "17":
                     continue  # stage sprites leave: no native form
                 else:

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -54,15 +55,24 @@ class PresentationAssetTests(unittest.TestCase):
         self.assertNotIn("countdown", catalog[0])
         self.assertEqual(artifacts, {})
 
-    def test_source_skip_is_per_song_even_when_the_pack_has_assets(self):
+    def test_source_skip_uses_the_verified_difficulty_binding_when_the_pack_has_assets(self):
         self.countdown_files()
-        catalog = [{"id": "Shatan"}, {"id": "shh"}]
-        countdown = converter._apply_countdown_metadata(
-            catalog, self.root, {}, self.sources, skip_key="frenemy")
+        reason = "data/Shatan/shatanScript.lua"
+        script = self.write(reason, b"error('inert source fixture')")
+        digest = hashlib.sha256(script.read_bytes()).hexdigest()
+        self.sources.add(script)
+        catalog = [{"id": "Shatan", "difficulties": [{"id": "normal", "chart": "shatan.json"}]},
+                   {"id": "shh", "difficulties": [{"id": "normal", "chart": "shh.json"}]}]
+        with patch.dict(converter.COUNTDOWN_SKIP_SHA256, {reason: digest}):
+            countdown = converter._apply_countdown_metadata(
+                catalog, self.root, {}, self.sources, skip_key="frenemy", source_root=self.root,
+                difficulty_bindings={"shatan.json": {"resource": "shatan", "hashes": {digest}},
+                                     "shh.json": {"resource": "shh", "hashes": set()}})
         self.assertIsNotNone(countdown)
-        self.assertTrue(catalog[0]["countdown"]["skip"])
-        self.assertEqual(catalog[0]["countdown"]["source"], "data/Shatan/shatanScript.lua")
-        self.assertNotIn("countdown", catalog[1])
+        self.assertEqual(catalog[0]["difficulties"][0]["countdown"],
+                         {"skip": True, "source": reason, "sourceSha256": digest})
+        self.assertFalse(catalog[1]["difficulties"][0]["countdown"]["skip"])
+        self.assertNotIn("countdown", catalog[0])
 
     def test_aire_uses_idle_prefix_and_preserves_trimmed_sprite_canvas(self):
         pixels = bytes((255, 0, 0, 255)) * 12

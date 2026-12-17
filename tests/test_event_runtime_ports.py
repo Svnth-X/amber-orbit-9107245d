@@ -87,9 +87,9 @@ class EventPropertyTests(unittest.TestCase):
         ])
         pulses = [(time, effect[1]) for time, group in chart["song"]["events"]
                   for effect in group if effect[0] == "Codename Camera Bop"]
-        self.assertEqual(pulses, [(0, [444444, 1]), (100, [444444, 0]),
-                                 (200, [444444, 0]), (300, [16, 0]),
-                                 (400, [16, 2]), (500, [16, 0])])
+        self.assertEqual(pulses, [(0, [111111, 1]), (100, [111111, 0]),
+                                 (200, [111111, 0]), (300, [4, 0]),
+                                 (400, [4, 2]), (500, [4, 0])])
         self.assertEqual(report["eventReport"][0]["status"], "partial-port")
         self.assertEqual(report["eventReport"][0]["deliveries"], {"song.events": 6})
 
@@ -132,6 +132,27 @@ class EventRuntimeTests(unittest.TestCase):
             script.write_text(source, encoding="utf-8")
             result = subprocess.run([LUAU, str(script)], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rehearsal_touch_lanes_have_separated_44_pixel_targets(self):
+        source = (ROOT / "runtime/StageRehearsal.client.luau").read_text(encoding="utf-8")
+        lane_x = source[source.index("local function laneX"):source.index("local function mediaError")]
+        self.run_luau(lane_x + '''
+local function check(viewportWidth, hud, single, shift)
+    local frameWidth = viewportWidth * hud
+    local previous
+    for lane = 4, 7 do
+        local center = viewportWidth * (0.5 + shift) + (laneX(lane, single, viewportWidth, hud, shift) - 0.5) * frameWidth
+        assert(center - 22 >= -0.001 and center + 22 <= viewportWidth + 0.001)
+        if previous then assert(center - previous >= 43.999) end
+        previous = center
+    end
+end
+check(320, 1, false, 0)
+check(390, 1, false, 0)
+check(320, 0.65, false, 0.12)
+check(320, 0.65, true, -0.12)
+check(1240, 1, false, 0)
+''')
 
     def test_complete_loader_compiles(self):
         source = (ROOT / "runtime/fnfmodtest_loader.luau").read_text(encoding="utf-8")
@@ -348,12 +369,14 @@ local pack = {_calls = {}, _registeredFuncs = {}}
 function pack:add(callbacks) self.callbacks = callbacks end
 local function upvalueValues() return {pack} end
 local function nowMs(ctx) return ctx.ms end
+local stats={allowHealthDrain=true}
 local StageCallbacks = {beat = function(ctx, beat) ctx.seenBeat = beat end,
     sync = function(ctx, ms) ctx.seenMs = ms end}
 ''' + attach + '''
 local ctx = {alive = true, spriteOnly = false, gameplay = {}, stageCallbacks = {}, ms = 400,
-    refs = {globals = {goodHit = function() end}}}
+    refs = {globals = {goodHit = function() end,getHealthStats=function()return stats end}}}
 assert(attachGameplayCallbacks(ctx))
+assert(stats.allowHealthDrain==false and not ctx.healthCallbacksRequired)
 assert(ctx.gameplayCallbacks == pack.callbacks and ctx.gameplayPack == pack)
 pack.callbacks.onBeatHit(1)
 pack.callbacks.onUpdatePost()

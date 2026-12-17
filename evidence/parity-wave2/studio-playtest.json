@@ -1,0 +1,87 @@
+{
+  "date": "2026-12-17",
+  "source": "Studio client test output and separate observations on the same local copy",
+  "place": "build/parity-wave2-1.6.1/verified-studio-wave2/StageRehearsalCandidate.rbxlx",
+  "placeSha256": "90cb2816b9fd24e88e2db6068727a0b3306c2285117a41ac13f157dc54ebf3ab",
+  "sourcePlaceSha256": "3518cbc0322391958fe26d15f169ebf0fbc7301b711168747f0107b1c81010c3",
+  "playerSourceSha256": "bb9b810d150b73320f1514da4fe0d2f967d5753c9173e5be099ad1ecb949d833",
+  "refreshBuilderSha256": "a3632795e768b057fb1bdeb0a32feb93a0d0ec2a8bf3326d1988b2c9b0f1504e",
+  "candidateReportSha256": "c1a00bcc0074cfeb5e0da03a86005b923371898ba7b26a52eb090770d595af63",
+  "testReceiptSha256": "fe4635cb9b9c7743865e75e2c1f25ffda50f00a848c80cbdaf8c6ac31e999a25",
+  "verificationSha256": "3540661828d382f11eb21b619bbe6426a619dd9d57bee292f59ea7fdb5f152b4",
+  "test": "tests/rehearsal_studio.luau",
+  "testSha256": "6753df2ac18199152460080d1731d5fff7185aa48ce5e60416cb0293ad42beba",
+  "result": {
+    "checks": 2791,
+    "charts": 113,
+    "swaps": 62,
+    "videos": 30,
+    "pages": 1177,
+    "sounds": 27,
+    "pilots": 1,
+    "images": 49,
+    "visibleImages": 40,
+    "beyondRecording": 8,
+    "otherBranch": 1,
+    "endings": 12,
+    "errors": []
+  },
+  "coverage": {
+    "assembly": "Re-exported 93 models, 26805 parts and 136 point lights. All model hashes, 113 chart routes, 62 changes and 113 track hashes matched. The authored library and saved place retained their prior hashes.",
+    "timing": "Loaded all charts, sampled playback, sought to the boundary and 1 ms before each room change, and stopped each chart. For 12 charts with changes, also sought to 300 ms before the end and tested natural completion and replay.",
+    "media": "30 converted clips and one Game Guardians pilot. The 27 cue audio checks cover readiness. The first probe found 43 of 49 art labels unready while hidden. The revised test checks the first cue for each image path per chart, including negative intro time. Eight paths across ten cues fall after the Chromokopia and Izzy Song recordings. A separate run covered Nocturnal's good ending.",
+    "imageFollowUp": {"routes": 22, "readyOnFirstVisibleFrame": 39, "screamPreRollShownAndLoadedMs": [-3499,-250,-1], "screamHiddenMs": [0,1]},
+    "limits": "These are Studio rehearsals with seeks. The run does not measure native Project: Afternight rendering or 113 uninterrupted playthroughs."
+  },
+  "focusedChecks": {
+    "firebrand": {
+      "switchMs": [12700, 19100, 25500, 31900, 38300, 44700, 63800, 76700, 92409.756097561],
+      "modes": [1, 2, 1, 2, 0, 3, 1, 3, 4],
+      "enabledLampIds": [[1], [1,3,5,7], [1], [1,3,5,7], [1,2,3,4,5,6,7,8], [1,2,3,4,5,6,7,8], [1], [1,2,3,4,5,6,7,8], []],
+      "enabledAt19200ms": [2,4,6,8]
+    },
+    "firstOpponentHeadFromHealthOne": {"firebrand": 0.97, "snowed-in": 1, "shelixir": 0.99, "bullshit": 0.99, "yuh": 1, "friedrice": 1},
+    "yuh": {"sampleMs": [1000,8000,8777,9500,14610,1000], "receptorAlpha": [0,0,0.7061,1,1,0], "readyPages": 37, "visiblePages": [1,1,1,1,0,1], "clipAudioCreated": false},
+    "verbalase": {"sampleMs": [64310,66800,67000,67200], "receptorAlpha": [0.3,0.3,0.475,1]},
+    "bullshit": {"sampleMs": [53100,74500,95000,113000], "receptorAlpha": [1,1,1,1]},
+    "friedrice": {"sampleMs": [100,4200,8300], "rollDegrees": [30,1.012,0], "blackoutAlpha": [1,0.4894,0]},
+    "shelixir": {"readyPages": 33, "pausedAtSeconds": 3.1, "resumedToSeconds": 3.484, "pausedSeekSeconds": 6.45, "exitStoppedAudio": true, "stopRemovedAudio": true},
+    "morado": {"rate": 0.9, "readyPages": 21, "sampleMs": [1600,3200,6000,9214], "visiblePages": [4,8,14,null], "clipClockSeconds": [1.44,2.88,5.4,0], "sourceVideoSeconds": 8.291534, "legacyTranscodeSeconds": 9.2},
+    "nocturnal": {
+      "method": "Studio input bindings triggered the lane actions. The music clock jumped between pickups to preserve the count. Both runs advanced through the decision and then played the final fraction of the recording.",
+      "runs": [
+        {"startCount": 0, "collected": 9, "sampleMs": 197074, "onlyVisibleEnding": "bad", "imageLoaded": true, "endClean": true},
+        {"startCount": 0, "collected": 10, "sampleMs": 197076, "onlyVisibleEnding": "good", "imageLoaded": true, "endClean": true}
+      ]
+    },
+    "clicks": {
+      "Pause": "Froze the Game Guardians pilot",
+      "Skip": "Cleared the paused intro at song time zero",
+      "Forward": "Moved to 10000 ms",
+      "Back": "Returned to zero",
+      "Replay": "Restarted the pilot",
+      "Next": "Opened Miku",
+      "Prev": "Returned to Game Guardians",
+      "Pack": "Opened the next pack, Miku",
+      "Motion": "Toggled Still and returned to Motion",
+      "Heal": "Raised health from 1 to 1.08 during playback",
+      "Stop": "Returned to stopped state with an empty room and no cue media"
+    },
+    "layout": {
+      "orientation": "LandscapeSensor",
+      "insets": "DeviceSafeInsets",
+      "device": "iPhone 7 simulator",
+      "viewportPx": [666,374],
+      "stagePx": [384,216],
+      "playbackButtonMinPx": [70,44],
+      "padPx": [44,216],
+      "padLeftEdgesPx": [349,393,437,481],
+      "maxCenterErrorPx": 0.000006,
+      "desktopViewportPx": [1346,388],
+      "desktopPadPx": [44,291],
+      "desktopMinGapPx": 3.56396
+    }
+  },
+  "console": {"asset": "rbxassetid://203785492", "message": "Asset type does not match requested type", "count": 3, "source": "unidentified"},
+  "finalState": {"playMode": "Edit", "device": "default", "simulationBarOpen": false, "editQuality": "Automatic", "playQuality": "Level04", "savedQuality": "QualityLevel2", "graphics": "Selected device", "memory": "Not simulated", "tier": "4 GB", "load": "Low"}
+}

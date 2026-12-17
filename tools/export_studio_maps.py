@@ -62,10 +62,19 @@ def export_maps(place_path, index_path, output):
     player = players[0]
     maps = next(obj for obj in player.findall("Item") if name(obj) == "StageMaps")
     library = next(obj for obj in player.findall("Item") if name(obj) == "Rehearsal")
-    tracks = {json.loads(obj.findtext("Properties/string[@name='Value']"))["id"]:
-              json.loads(obj.findtext("Properties/string[@name='Value']")) for obj in library.findall("Item")}
+    track_rows = [json.loads(obj.findtext("Properties/string[@name='Value']")) for obj in library.findall("Item")]
+    tracks = {track["id"]: track for track in track_rows}
+    if not tracks or len(tracks) != len(track_rows):
+        raise ValueError("Expected a nonempty rehearsal library with unique chart IDs")
     index_bytes = index_path.read_bytes()
     index = json.loads(index_bytes)
+    if not isinstance(index, list) or not index:
+        raise ValueError("Expected a nonempty map routing index")
+    chart_ids = ["/".join(row[key] for key in ("packId", "songId", "difficultyId")) for row in index]
+    if len(chart_ids) != len(set(chart_ids)):
+        raise ValueError("Duplicate chart IDs in map routing index")
+    if set(chart_ids) != set(tracks):
+        raise ValueError("Map routing index must cover exactly the saved rehearsal charts")
     models = {name(obj): obj for obj in maps.findall("Item")}
     if len(models) != len(maps.findall("Item")):
         raise ValueError("Duplicate map names")
@@ -76,8 +85,14 @@ def export_maps(place_path, index_path, output):
         for target in [row["map"], *(change["map"] for change in row["changes"])]:
             if target not in models:
                 raise ValueError(f"Missing map {target}")
-    output.mkdir(parents=True, exist_ok=True)
+    look = next((obj for obj in player.findall("Item") if name(obj) == "StageLook"), None)
+    if look is None:
+        raise ValueError("Missing authored StageLook implementation")
+    source_code = look.findtext("Properties/ProtectedString[@name='Source']") or look.findtext("Properties/string[@name='Source']")
+    if not source_code:
+        raise ValueError("Missing authored StageLook source")
     exported = []
+    prepared = []
     for map_name, model in sorted(models.items()):
         if not re.fullmatch(r"[\w-]+", map_name, re.ASCII) or model.get("class") != "Model":
             raise ValueError(f"Invalid map model: {map_name}")
@@ -109,21 +124,22 @@ def export_maps(place_path, index_path, output):
                 element.text = None
             element.tail = None
         data = ET.tostring(document, encoding="utf-8")
-        path = output / f"{map_name}.rbxmx"
-        path.write_bytes(data)
+        prepared.append((f"{map_name}.rbxmx", data))
         exported.append({"name": map_name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
                          "parts": sum(obj.get("class") == "Part" for obj in objects),
                          "lights": sum(obj.get("class") == "PointLight" for obj in objects),
                          "attributes": attributes(model)})
-    (output / "index.json").write_bytes(index_bytes)
-    look = next(obj for obj in player.findall("Item") if name(obj) == "StageLook")
-    source_code = look.findtext("Properties/ProtectedString[@name='Source']") or look.findtext("Properties/string[@name='Source']")
-    (output / "StageLook.studio.luau").write_text(source_code, encoding="utf-8")
     report = {"source": str(place_path.resolve()), "sourceSha256": hashlib.sha256(source).hexdigest(),
               "mapCount": len(exported), "profileCount": sum(m["attributes"].get("ProfileVersion") == 3 for m in exported),
               "palettes": sorted({m["attributes"]["Grade"] for m in exported if m["attributes"].get("ProfileVersion") == 3}),
-              "charts": len(index), "mapChanges": sum(len(row["changes"]) for row in index), "maps": exported}
-    (output / "export-report.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+               "charts": len(index), "mapChanges": sum(len(row["changes"]) for row in index), "maps": exported}
+    report_text = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    output.mkdir(parents=True, exist_ok=True)
+    for filename, data in prepared:
+        (output / filename).write_bytes(data)
+    (output / "index.json").write_bytes(index_bytes)
+    (output / "StageLook.studio.luau").write_text(source_code, encoding="utf-8")
+    (output / "export-report.json").write_text(report_text, encoding="utf-8")
     return report
 
 

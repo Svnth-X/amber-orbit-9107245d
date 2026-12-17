@@ -1,4 +1,5 @@
 import base64
+import json
 from pathlib import Path
 import shutil
 import struct
@@ -8,6 +9,8 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from tools.export_studio_maps import attributes
+from tools.stage_rehearsal import stage_rules
+from converters import codename_to_afn as importer, stage_scenes
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +47,54 @@ class StageUpgradeRuntimeTests(unittest.TestCase):
     def helpers(self):
         source = (ROOT / "runtime/fnfmodtest_loader.luau").read_text(encoding="utf-8")
         return source[source.index("local StageScenery ="):source.index("local function setStageLighting")]
+
+    def test_converted_firebrand_callbacks_reach_both_kiln_preparers(self):
+        switches = [(12700, "1"), (19100, "2"), (25500, "1"), (31900, "2"),
+                    (38300, "0"), (44700, "3"), (63800, "1"), (76700, "3"),
+                    (92409.756097561, "4")]
+        chart, _ = importer.convert_chart({"codenameChart": True, "scrollSpeed": 2,
+            "strumLines": [{"type": 0, "notes": []}, {"type": 1, "notes": []}],
+            "events": [{"time": time, "name": "HScript Call", "params": ["beatSwitch", mode]}
+                       for time, mode in switches] + [
+                           {"time": 76800, "name": "BPM Change", "params": [123]}]},
+            {"name": "firebrand", "bpm": 150}, script_hashes={stage_scenes.FIREBRAND_STAGE})
+        self.assertTrue(all(event["name"] == "PFN Stage Call" for event in chart["pfnEvents"]))
+        manifest = {"scripts": [{"sha256": stage_scenes.FIREBRAND_STAGE}]}
+        rules = stage_rules(manifest, {"stage": "tank"}, chart)
+        self.assertEqual([(row[0], row[1]) for row in rules["beatLights"]],
+                         [(0, 0)] + [(time, int(mode)) for time, mode in switches])
+        self.assertEqual(stage_rules({"scripts": []}, {"stage": "tank"}, chart), {})
+        events = ",".join('{time=%s,name=%s,params={"beatSwitch",%s}}' %
+                          (event["time"], json.dumps(event["name"]), json.dumps(event["params"][1]))
+                          for event in chart["pfnEvents"])
+        expected = ",".join("{%s,%s,%s}" % tuple(row) for row in rules["beatLights"])
+        self.run_luau('local Color3={fromHex=function(value)return value end}\n' + self.helpers() + '''
+local callbacks={kind="firebrand",sourceSha256="''' + stage_scenes.FIREBRAND_STAGE + '''"}
+local ctx={bpm=150,stageSceneInfo={callbacks=callbacks}}
+local decoded={song={events={}},bpmChanges={{startTime=76800,bpm=123}},pfnEvents={''' + events + '''}}
+StageScenery.prepare(ctx,decoded)
+local expected={''' + expected + '''}
+assert(#ctx.stageKilns==10)
+for i,row in ipairs(expected) do
+    local actual=ctx.stageKilns[i]
+    assert(actual.t==row[1] and actual.value==row[2] and actual.beat==row[3])
+end
+for i=#expected,2,-1 do
+    local row=expected[i]
+    assert(StageScenery.at(ctx.stageKilns,row[1]-.001).value==expected[i-1][2])
+    assert(StageScenery.at(ctx.stageKilns,row[1]).value==row[2])
+    assert(StageScenery.at(ctx.stageKilns,row[1]+.001).value==row[2])
+end
+for _,params in ipairs({{"beatSwitch","2.5"},{"beatSwitch",2},{"beatSwitch","2","extra"}}) do
+    decoded.pfnEvents={{time=1000,name="PFN Stage Call",params=params}}
+    StageScenery.prepare(ctx,decoded)
+    assert(#ctx.stageKilns==1,"only exact reviewed callback arguments may affect kilns")
+end
+ctx.stageSceneInfo.callbacks={kind="firebrand",sourceSha256="unknown"}
+decoded.pfnEvents={{time=1000,name="PFN Stage Call",params={"beatSwitch","2"}}}
+StageScenery.prepare(ctx,decoded)
+assert(#ctx.stageKilns==1,"callback names cannot bypass the source gate")
+''')
 
     def test_timing_uses_song_tempo_and_selects_replay_and_backward_seek_cues(self):
         self.run_luau('local Color3={fromHex=function(value)return value end}\n' + self.helpers() + '''
@@ -99,6 +150,41 @@ for _,ms in ipairs({0,800,5200,6500,7400}) do
     end
 end
 assert(ctx.rep.stageScenery.reducedMotion)
+''')
+
+    def test_alternating_kilns_select_the_source_even_then_odd_light_ids(self):
+        rehearsal = (ROOT / "runtime/StageRehearsal.client.luau").read_text(encoding="utf-8")
+        pattern = rehearsal[rehearsal.index('    local pattern=get("beatLights"'):
+                            rehearsal.index('    local hud=if reduced')]
+        self.run_luau('''
+local Color3={fromHex=function(value)return value end}
+local game={GetService=function()return {ReducedMotionEnabled=false}end}
+''' + self.helpers() + '''
+local look={room={Name="Firebrand"},emitters={},moving={},kilns={},lastStep=-1,lastColor=-1}
+local lights,lamps={},{}
+for i=1,8 do
+    look.kilns[i]={part={},lamp={}}
+    lights[i]={}
+    lamps[i]={}
+end
+local ctx={bpm=120,stageScenery=look,stageKilns={{t=19100,value=2,beat=38}},rep={stageScenery={}}}
+local reduced=false
+local function get()return {19100,2,38}end
+local function rehearsal(ms,beat)
+''' + pattern + '''
+end
+for _,ms in ipairs({19500,20000,20500}) do
+    local beat=StageScenery.beat(ctx,ms)
+    StageScenery.draw(ctx,ms)
+    rehearsal(ms,beat)
+    local firstBeat=ms~=20000
+    for i=1,8 do
+        local expected=if firstBeat then i%2==0 else i%2==1
+        assert(look.kilns[i].lamp.Enabled==expected,`wrong light {i} at {ms}`)
+        assert((lights[i].Transparency<.8)==expected,`wrong rehearsal light {i} at {ms}`)
+        assert(lamps[i].Enabled==expected and math.abs(lamps[i].Brightness-look.kilns[i].lamp.Brightness)<1e-9)
+    end
+end
 ''')
 
     def test_lighting_profiles_transition_and_restore_after_interruption_and_replay(self):
