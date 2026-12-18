@@ -25,15 +25,27 @@ def lua(value):
 class RehearsalTimingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.charts = {}
-        for manifest in (ROOT / "build/rehearsal-packs").glob("*/manifest.json"):
+        cls.charts = None
+
+    def require_charts(self):
+        if self.charts is not None:
+            return
+        baseline = ROOT / "build/rehearsal-packs"
+        if not baseline.exists():
+            self.skipTest(f"Rehearsal baseline packs unavailable: {baseline}")
+        manifests = sorted(baseline.glob("*/manifest.json"))
+        self.assertEqual(len(manifests), 14, "Rehearsal baseline must contain all 14 pack manifests")
+        charts = {}
+        for manifest in manifests:
             pack = json.loads(manifest.read_bytes())
             for song in pack["songs"]:
                 for diff in song["difficulties"]:
                     path = manifest.parent / diff["chart"]
                     chart = json.loads(path.read_bytes())
                     timing = rehearsal_timing(chart, pack["provenance"]["sourceFormat"])
-                    cls.charts[path.stem] = chart, timing
+                    charts[path.stem] = chart, timing
+        self.assertEqual(len(charts), 113, "Rehearsal baseline must contain all 113 charts")
+        type(self).charts = charts
 
     def run_luau(self, body):
         source = (ROOT / "runtime/StageRehearsal.client.luau").read_text(encoding="utf-8")
@@ -114,6 +126,7 @@ assert(renderedZoom(get,-1)==1)
 ''')
 
     def test_source_sections_and_all_positive_tempo_changes(self):
+        self.require_charts()
         cases = [[chart["song"]["bpm"], chart.get("bpmChanges", []),
                   {"sectionClock": timing["sectionClock"]} if "sectionClock" in timing else {}]
                  for chart, timing in self.charts.values()]
@@ -162,6 +175,7 @@ assert(math.abs(sample(1502.5)-2.005)<1e-10 and sample(250)==.5)
 ''')
 
     def test_same_lane_stacks_and_independent_chords(self):
+        self.require_charts()
         stacks = []
         for name, (chart, _) in self.charts.items():
             groups = {}
@@ -187,6 +201,10 @@ for _,pair in stacks do
         assert(hits==0 and misses==1)
     end
 end
+''')
+
+    def test_independent_chords_and_close_heads(self):
+        self.run_luau('''
 start({{1000,0,0,0,""},{1000,1,0,0,""},{1000,1,1,0,""},{1004.999,1,0,0,""},{1009.999,1,0,0,""}})
 input(0,true,1000)
 assert(hits==1 and not taken[1] and not taken[3] and not taken[4] and not taken[5])
@@ -196,6 +214,7 @@ assert(hits==2 and misses==2)
 ''')
 
     def test_codename_last_required_segment_including_partial_tails(self):
+        self.require_charts()
         checks, near = [], 0
         for chart, timing in self.charts.values():
             step = timing.get("codenameStepMs")
@@ -221,6 +240,10 @@ for _,case in checks do
     assert(holds[note[3]]==note)
     assert(releasedEarly(note,last-.001,step) and not releasedEarly(note,last+.001,step))
 end
+''')
+
+    def test_codename_partial_tail_thresholds(self):
+        self.run_luau('''
 for _,length in {50,75,75.001,99.9999999,100,110,110.001,275} do
     start({{1000,1,1,length,""}},{codenameStepMs=100})
     input(1,true,1000)
@@ -231,6 +254,7 @@ end
 ''')
 
     def test_psych_uses_owning_section_and_earliest_eligible_head(self):
+        self.require_charts()
         count = skipped = 0
         cases = []
         for name, (chart, timing) in self.charts.items():
@@ -262,6 +286,10 @@ for _,case in cases do
     end
 end
 assert(checked==3)
+''')
+
+    def test_psych_earliest_eligible_head_and_codename_nearest_head(self):
+        self.run_luau('''
 local fast={{15330,1,3,0,""},{15360,1,3,900,""}}
 start(fast,{sectionClock={{0,0}},psychHoldChecks={16200}})
 input(3,true,15358)
@@ -272,6 +300,7 @@ assert(taken[2] and not taken[1])
 ''')
 
     def test_cross_tempo_chord_audio_clock_pause_release_and_seek(self):
+        self.require_charts()
         chart, timing = self.charts["game-guardians.normal"]
         notes = sorted(list(n) for n in rows(chart["song"]).elements())
         chord = [n for n in notes if n[1] and abs(n[0] - 75942.857) < .001]
@@ -304,6 +333,10 @@ for _,speed in {.5,1,2} do
     seek(t)
     assert(misses==0 and hits==0 and not next(holds))
 end
+''')
+
+    def test_early_release_and_hit_window_boundaries(self):
+        self.run_luau('''
 start({{1000,1,0,87,"GF Sing"}})
 input(0,true,900)
 input(0,false,995)

@@ -153,6 +153,7 @@ The exported chart uses flashes or zooms for the Nocturnal images. The
 video, closing image and count-in sounds also play in the Studio rehearsal.
 
 Run `python -B -m unittest discover -s tests` to check the importer.
+See [test setup](tests/README.md) for dependencies and optional local integration fixtures.
 
 ## Original investigation, December 2026
 

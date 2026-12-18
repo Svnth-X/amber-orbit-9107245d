@@ -92,8 +92,11 @@ class DifficultyConverterTests(unittest.TestCase):
                 self.assertEqual(diff['countdown']['skip'], expected, (song['id'], diff['id']))
 
     def test_all_prior_skip_scripts_are_hash_verified_from_supplied_sources(self):
+        packs = ROOT / 'build/rehearsal-packs'
+        if not packs.exists():
+            self.skipTest('Local rehearsal packs required for prior countdown bindings; see tests/README.md')
         checked = 0
-        for path in sorted((ROOT / 'build/rehearsal-packs').glob('*/manifest.json')):
+        for path in sorted(packs.glob('*/manifest.json')):
             baseline = json.loads(path.read_text(encoding='utf-8'))
             source = EXT / baseline['provenance']['sourcePack']
             for song in baseline['songs']:

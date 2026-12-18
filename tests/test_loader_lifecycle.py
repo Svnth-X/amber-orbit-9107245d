@@ -193,6 +193,81 @@ fail=false
 assert(M.stop().ok and activeCtx==nil and cleanups==2 and reopens==1)
 ''')
 
+    def test_failed_category_install_preserves_existing_pack_interception_and_can_retry(self):
+        source = self.loader()
+        fire_patch = source[source.index("local function installFirePatch"):
+                            source.index("local function preflightImpl")]
+        install = source[source.index("function M.install(opts: any)"):
+                         source.index("function M.uninstall(opts: any)")]
+        self.run_luau('''
+local function scenario(existing, failure)
+    local M = {_installedMods = {}, _basePath = "packs", _modName = "initial"}
+    local activeCtx = nil
+    local firePatch = {installed = false, blockedDuringRun = 0, samples = {}, swallowedPick = 0, localPlay = 0}
+    local sent, plays = 0, 0
+    local original = function() sent += 1 end
+    local task = {spawn = function(fn) fn() end}
+    local function startLocalPlay(mod, song, diff, rate)
+        assert(mod == "A" and song == "song" and diff == "Normal" and rate == 1)
+        plays += 1
+    end
+    local mode = "success"
+    local refs = {networkFunctions = {fireServer = original}, songIds = {}, selector = {}}
+    refs.selector.addCategory = function(_, category)
+        if mode == "throw" then error("category registration failed") end
+        if mode == "nil" then return nil end
+        return category
+    end
+    local DEFAULT_BASE_PATH, DEFAULT_MOD_NAME = "packs", "initial"
+    local function siblingStageMapsPath() return "StageMaps" end
+    local function isSafeRel() return true end
+    local function preflightImpl() M._refs = refs; return true, {gates = {}, pools = {}} end
+    local function loadManifest()
+        return {songs = {{id = "song", title = "Song", difficulties = {{id = "normal"}}}}}
+    end
+    local function buildRegistryEntry() return {Songs = {["song-Normal"] = {}}} end
+    local function songIdOf(song) return song.id end
+    local function canonicalDiffName() return "Normal" end
+    local function ensureDifficultyType() return true end
+    local function buildAudioInfo() return {} end
+    local ColorSequence = {new = function() return {} end}
+    local Color3 = {fromRGB = function() return {} end}
+    local function loadCategoryIcon() end
+    local function loadSongIcon() end
+    local function canonicalNormalKey() return "Normal" end
+''' + fire_patch + install + '''
+    local first, wrapper
+    if existing then
+        assert(M.install({modName = "A"}).ok)
+        first, wrapper = M._installedMods.A, refs.networkFunctions.fireServer
+        refs.networkFunctions.fireServer("PickSong", "A", "song")
+        assert(sent == 0 and firePatch.swallowedPick == 1)
+    end
+    mode = failure
+    local failed = M.install({modName = "B"})
+    assert(not failed.ok and failed.stage == "addCategory-failed")
+    assert(not M._installedMods.B and not refs.songIds.B)
+    if existing then
+        assert(M._installedMods.A == first and refs.songIds.A == first.entry)
+        assert(firePatch.installed and refs.networkFunctions.fireServer == wrapper)
+        refs.networkFunctions.fireServer("PickSong", "A", "song")
+        refs.networkFunctions.fireServer("Play", "A", "song", "Normal", 1)
+        assert(sent == 0 and firePatch.swallowedPick == 2 and plays == 1)
+    else
+        assert(not firePatch.installed and refs.networkFunctions.fireServer == original)
+    end
+    refs.networkFunctions.fireServer("PickSong", "B", "song")
+    assert(sent == 1)
+    mode = "success"
+    assert(M.install({modName = "B"}).ok and M._installedMods.B and firePatch.installed)
+    refs.networkFunctions.fireServer("PickSong", "B", "song")
+    assert(sent == 1)
+end
+for _, existing in ipairs({false, true}) do
+    for _, failure in ipairs({"throw", "nil"}) do scenario(existing, failure) end
+end
+''')
+
     def test_uninstalling_other_category_keeps_active_run_guard(self):
         source = self.loader()
         remove = source[source.index("local function removeValue"):source.index("function M.install")]

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -35,6 +36,15 @@ def atomic_copy(source, target):
 def deploy(candidate, live):
     report = json.loads((candidate / "export-report.json").read_bytes())
     loader = ROOT / "runtime/fnfmodtest_loader.luau"
+    loader_data = loader.read_bytes()
+    versions = re.findall(rb'\bVERSION\s*=\s*"(\d+\.\d+\.\d+)"', loader_data)
+    if len(versions) != 1:
+        raise ValueError("Expected one loader VERSION")
+    version = versions[0].decode("ascii")
+    loader_sha = hashlib.sha256(loader_data).hexdigest()
+    archive = ROOT / "build" / f"deployed-fnfmodtest_loader-{version}.luau"
+    if archive.exists() and digest(archive) != loader_sha:
+        raise ValueError(f"Different loader already archived for {version}: {archive}")
     if digest(Path(report["source"])) != report["sourceSha256"]:
         raise ValueError("Studio place changed after export")
     expected = {entry["name"] + ".rbxmx": entry["sha256"] for entry in report["maps"]}
@@ -47,7 +57,7 @@ def deploy(candidate, live):
     if (live / "StageMaps/index.json").read_bytes() != (candidate / "index.json").read_bytes():
         raise ValueError("Live routing differs")
     before_packs = {"live": pack_inventory(live), "rehearsal": pack_inventory(ROOT / "build/rehearsal-packs")}
-    backup = Path(tempfile.mkdtemp(prefix="maps-pre-1.6.0-", dir=Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"))
+    backup = Path(tempfile.mkdtemp(prefix=f"maps-pre-{version}-", dir=Path(os.environ["LOCALAPPDATA"]) / "Temp/opencode"))
     previous = {}
     for label, parent in (("rehearsal", rehearsal), ("live", live / "StageMaps")):
         previous[label] = {name: digest(parent / name) for name in expected}
@@ -56,11 +66,20 @@ def deploy(candidate, live):
                 target = backup / label / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(parent / name, target)
-    shutil.copy2(live / loader.name, backup / "fnfmodtest_loader.pre-1.6.0.luau")
+    shutil.copy2(live / loader.name, backup / "fnfmodtest_loader.pre-update.luau")
+    loader_snapshot = backup / loader.name
+    loader_snapshot.write_bytes(loader_data)
     plan = {"backup": str(backup), "loaderBefore": digest(live / loader.name),
-            "loaderAfter": digest(loader), "previous": previous, "expected": expected,
+            "loaderVersion": version, "loaderArchive": str(archive),
+            "loaderAfter": loader_sha, "previous": previous, "expected": expected,
             "sourceSha256": report["sourceSha256"]}
     (backup / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    try:
+        with archive.open("xb") as archived:
+            archived.write(loader_data)
+    except FileExistsError:
+        if digest(archive) != loader_sha:
+            raise ValueError(f"Different loader already archived for {version}: {archive}")
     for label, parent in (("rehearsal", rehearsal), ("live", live / "StageMaps")):
         if any(digest(parent / name) != previous[label][name] for name in expected):
             raise ValueError(f"Concurrent map change: {label}")
@@ -69,17 +88,16 @@ def deploy(candidate, live):
                 atomic_copy(candidate / name, parent / name)
         if any(digest(parent / name) != sha for name, sha in expected.items()):
             raise ValueError(f"Map verification failed: {label}")
-    atomic_copy(loader, live / loader.name)
+    atomic_copy(loader_snapshot, live / loader.name)
     after_packs = {"live": pack_inventory(live), "rehearsal": pack_inventory(ROOT / "build/rehearsal-packs")}
-    if before_packs != after_packs or digest(loader) != digest(live / loader.name):
+    if before_packs != after_packs or loader_sha != digest(live / loader.name):
         raise ValueError("Deployment verification failed")
-    shutil.copy2(loader, ROOT / "build/deployed-fnfmodtest_loader-1.6.0.luau")
-    receipt = {"ok": True, "loaderVersion": "1.6.0", "backup": str(backup), "loaderSha256": digest(loader),
+    receipt = {"ok": True, "loaderVersion": version, "backup": str(backup),
+               "loaderArchive": str(archive), "loaderSha256": loader_sha,
                "sourceSha256": report["sourceSha256"], "maps": report["mapCount"], "profiles": report["profileCount"],
                "palettes": len(report["palettes"]), "chartRoutes": report["charts"], "mapChanges": report["mapChanges"],
                "liveMapsChanged": sum(previous["live"][name] != sha for name, sha in expected.items() if name.endswith(".rbxmx")),
                "packFilesVerifiedUnchanged": len(before_packs["live"]), "chartAudioOrPackFilesWritten": 0}
-    (ROOT / "build/live-deployment-1.6.0.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     (backup / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
 

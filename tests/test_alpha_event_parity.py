@@ -12,8 +12,13 @@ from converters import codename_to_afn as converter
 ROOT = Path(__file__).resolve().parents[1]
 ORIGINALS = Path("C:/Users/Administrator/Desktop/Referencesandmods/(Zipped) Mods/extracted")
 LUAU = shutil.which("luau")
-EVENTS = (ROOT / "evidence/decompiled/Events.lua").read_text(encoding="utf-8")
-CLIENT = (ROOT / "evidence/decompiled/Client.lua").read_text(encoding="utf-8")
+
+
+def captured_text(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise unittest.SkipTest(f"Native capture unavailable: {path}")
 
 
 def literal(value):
@@ -24,10 +29,10 @@ def literal(value):
     return json.dumps(value)
 
 
-def handler(name, next_name):
-    start = EVENTS.index(f'    ["{name}"] = function')
-    stop = EVENTS.index(f'    ["{next_name}"]', start)
-    return EVENTS[start:stop]
+def handler(events, name, next_name):
+    start = events.index(f'    ["{name}"] = function')
+    stop = events.index(f'    ["{next_name}"]', start)
+    return events[start:stop]
 
 
 class AlphaEventParityTests(unittest.TestCase):
@@ -48,10 +53,12 @@ class AlphaEventParityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def bop_fixture(self, actions, assertions):
-        step_start = CLIENT.index("        for _, v119 in { camHUD, camGame } do", CLIENT.index("    function stepHit(p)"))
-        step_stop = CLIENT.index("        local v119 = song3.notes", step_start)
-        zoom_start = CLIENT.index("    function camZoom(state)")
-        zoom_stop = CLIENT.index("    globals.camHUD", zoom_start)
+        events = captured_text(ROOT / "evidence/decompiled/Events.lua")
+        client = captured_text(ROOT / "evidence/decompiled/Client.lua")
+        step_start = client.index("        for _, v119 in { camHUD, camGame } do", client.index("    function stepHit(p)"))
+        step_stop = client.index("        local v119 = song3.notes", step_start)
+        zoom_start = client.index("    function camZoom(state)")
+        zoom_stop = client.index("    globals.camHUD", zoom_start)
         self.run_luau('''
 local camHUD = {cameraBeatZoom = 0.03, zoom = 1}
 local camGame = {cameraBeatZoom = 0.015, zoom = 1}
@@ -61,12 +68,12 @@ local v2 = {setProperty = function(path, value)
     target[key] = value
 end}
 local eventCases = {
-''' + handler("Codename Camera Bop", "Codename BPM Change") + '''
+''' + handler(events, "Codename Camera Bop", "Codename BPM Change") + '''
 }
-''' + CLIENT[zoom_start:zoom_stop] + '''
+''' + client[zoom_start:zoom_stop] + '''
 local function step(step2)
     local v31 = true
-''' + CLIENT[step_start:step_stop] + '''
+''' + client[step_start:step_stop] + '''
 end
 local actions = ACTIONS
 local function apply(index)
@@ -121,10 +128,11 @@ assert(math.abs(camGame.zoom - before - 0.0075) < 1e-9)
 ''')
 
     def flash_fixture(self, actions):
-        aliases_start = EVENTS.index('    ["Afternight Flash Reverse"]')
-        aliases_stop = EVENTS.index('    ["Afternight HUD Fade"]', aliases_start)
-        resolve_start = EVENTS.index("for k, v12 in eventCases do")
-        resolve_stop = EVENTS.index("local Events = {}", resolve_start)
+        events = captured_text(ROOT / "evidence/decompiled/Events.lua")
+        aliases_start = events.index('    ["Afternight Flash Reverse"]')
+        aliases_stop = events.index('    ["Afternight HUD Fade"]', aliases_start)
+        resolve_start = events.index("for k, v12 in eventCases do")
+        resolve_stop = events.index("local Events = {}", resolve_start)
         self.run_luau('''
 local fullScreenFrames = {}
 local function layer()
@@ -149,9 +157,9 @@ local function createFullScreenFrame(name, color)
 end
 local callEvent
 local eventCases = {
-''' + handler("Afternight Flash", "Afternight Flash Reverse")
-        + EVENTS[aliases_start:aliases_stop] + "}\n"
-        + EVENTS[resolve_start:resolve_stop] + '''
+''' + handler(events, "Afternight Flash", "Afternight Flash Reverse")
+        + events[aliases_start:aliases_stop] + "}\n"
+        + events[resolve_start:resolve_stop] + '''
 local actions = ACTIONS
 for _, rate in {0.5, 1, 2} do
     v2.playbackRate = rate
@@ -213,8 +221,10 @@ assert(#pending == before, "native camera-flash preference must remain effective
         self.flash_fixture([action for _, group in native["events"] for action in group])
 
     def test_native_alpha_overwrites_base_and_note_inheritance_is_conditional(self):
-        start = CLIENT.index("                            if v127.shareAlpha then")
-        stop = CLIENT.index("                            local scale", start)
+        events = captured_text(ROOT / "evidence/decompiled/Events.lua")
+        client = captured_text(ROOT / "evidence/decompiled/Client.lua")
+        start = client.index("                            if v127.shareAlpha then")
+        stop = client.index("                            local scale", start)
         self.run_luau('''
 local receptors = {{alpha = 0}, {alpha = 0.35}, {alpha = 0.8}}
 local shared = {getReceptors = function() return receptors end}
@@ -225,7 +235,7 @@ local modules2 = {varTweener = {Create = function(_, receptor, _, goal)
 end}}
 local v2 = {playbackRate = 1}
 local eventCases = {
-''' + handler("Afternight Strums Alpha", "Afternight Strums Side Alpha") + '''
+''' + handler(events, "Afternight Strums Alpha", "Afternight Strums Side Alpha") + '''
 }
 eventCases["Afternight Strums Alpha"](0.3, 0)
 eventCases["Afternight Strums Alpha"](1, 0)
@@ -233,11 +243,11 @@ assert(receptors[1].alpha == 1 and receptors[2].alpha == 1,
     "native absolute alpha loses independent hidden/dim state")
 local strum = receptors[3]
 local v127 = {shareAlpha = true, multAlpha = 0.3, alpha = 1}
-''' + CLIENT[start:stop] + '''
+''' + client[start:stop] + '''
 assert(v127.alpha == 0.3, "shared notes preserve multAlpha")
 v127 = {shareAlpha = false, multAlpha = 0.3, alpha = 0.7}
 strum.alpha = 0
-''' + CLIENT[start:stop] + '''
+''' + client[start:stop] + '''
 assert(v127.alpha == 0.7, "unshared notes bypass receptor alpha")
 ''')
 
@@ -277,8 +287,9 @@ class CapturedPlayerAlphaTests(unittest.TestCase):
     run_luau = AlphaEventParityTests.run_luau
     def captured(self, name, digest):
         path = CAPTURE / f"{name}-{digest}.lua"
+        text = captured_text(path)
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
-        return path.read_text(encoding="utf-8")
+        return text
 
     def yuh_events(self):
         source = self.original("yerman/mods/data/yuh/yuh.json",

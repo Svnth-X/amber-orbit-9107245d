@@ -8817,7 +8817,9 @@ function M.install(opts: any)
 		return selector:addCategory(catState)
 	end)
 	if not okCat or type(catResult) ~= "table" then
-		restoreFirePatch()
+		if type(M._installedMods) ~= "table" or next(M._installedMods) == nil then
+			restoreFirePatch()
+		end
 		rawset(songIds, modName, prevEntry)
 		rep.stage = "addCategory-failed"
 		rep.err = tostring(catResult)
